@@ -5,10 +5,11 @@ WebAssembly in one offline HTML file. The yard is OpenStreetMap's track
 geometry (extract of 2026-11-15), drawn as a control-room schematic: 12 portals, 16 platform tracks, 44 signals
 and 242 routes. The traffic is drawn from the seed at the rates of a 2016
 survey of the station's berthing chart (about 275 trains on a busy day, 22 in
-the 09:00 hour), with 139 real train numbers and names. You accept trains
-offered at the portals, set routes in to a platform and out again, and the
-interlocking refuses every route that is not safe. The score is three numbers,
-never one.
+the 09:00 hour), with 139 real train numbers and names. Each train comes in
+from one side of the station and is booked out on the far one. You accept
+trains offered at the portals, set routes in to a platform and out again, and
+the interlocking refuses every route that is not safe. The score is four
+numbers, never one.
 
 You start smaller. A ladder of three real stations near Delhi, each from
 OpenStreetMap, leads up to NDLS: Holambi Kalan (2 platforms, 3 trains),
@@ -28,7 +29,7 @@ Rebuild and check after a change, from `games/cabin/`:
 
 ```sh
 ./build.sh                                                            # dist/index.html
-env CARGO_TARGET_DIR=$HOME/.cache/cabin-target cargo test --release --workspace   # 80 tests, about 3 min
+env CARGO_TARGET_DIR=$HOME/.cache/cabin-target cargo test --release --workspace   # 97 tests, about 3 min
 python3 tools/verify_b8.py /tmp/cabin-shots                           # Playwright, real clicks
 env CARGO_TARGET_DIR=$HOME/.cache/cabin-target cargo run -p cabin-osm -- huk  # re-extract one station after editing data/<code>.overrides.toml
 ./fetch-osm.sh huk 28.7940,77.0940,28.8085,77.1110                    # refresh a station from Overpass; no arguments: NDLS
@@ -40,7 +41,7 @@ extractor) and syncs it. `build.sh` sets it itself.
 
 `build.sh` needs the `wasm32-unknown-unknown` target, `wasm-bindgen-cli` at
 the version in `Cargo.lock` (0.2.130), and `wasm-opt` (binaryen). It checks
-the wasm-bindgen version before it builds. `tools/README.md` lists the six
+the wasm-bindgen version before it builds. `tools/README.md` lists the ten
 verify scripts and what each covers. Run `./build.sh` before any of them: a
 script run on an old page proves nothing about the change.
 
@@ -51,8 +52,14 @@ script run on an old page proves nothing about the change.
 | Click a signal | choose it as the entry; its exits are ringed and listed as buttons under the panel |
 | Hover an exit | draw the route dashed |
 | Click an exit, or its button | set the route |
+| A greyed exit | the interlocking would refuse it; its button prints the reason before you click, and clicking it prints the same line |
 | Accept, in the rack's "due" bay | let an offered train in (Line Clear to the station in rear) |
 | Route, in the rack | choose the signal a waiting train stands at |
+| Show, on a rack row | pan to the train |
+| Hover or focus a rack row | ring its train and draw its set route on the panel |
+| `1`, `2`, `4`, or the buttons under the clock | game speed 1x, 2x, 4x; the active one is outlined and the board's speed field shows it |
+| Next due, under the rack | the next three trains not yet offered, each with its due time and side ("12229 07:00 S") |
+| Berthing chart | platforms down, 40 minutes across with a now line; hover a bar to ring its train, click it to choose the train's Starter; Hide puts it away and the command menu brings it back |
 | `Esc` | clear the choice |
 | `Delete` | cancel the chosen signal's route |
 | `Space` | pause; after a shift ends, play on unscored |
@@ -65,6 +72,7 @@ script run on an old page proves nothing about the change.
 | Level 1 to 3, `?station=huk`, `nur`, `dee` | the level's invented trains; done when every one has left by a portal, which opens the next level | yes, no bests |
 | Practice | 2 to 6 trains in 30 game minutes | no |
 | Light / Normal / Peak | 0.5 / 0.75 / 1.0 of the busy day's hourly rate: about 13 / 19 / 26 trains | yes |
+| Timetable (`?mode=timetable`) | the 18 trains RailYatri lists at NDLS from 06:30 to 08:00, at their listed minutes less a 5 minute run-in; each shows its usual platform | yes |
 
 A shift is 90 game minutes, 06:30 to 08:00, which is 22.5 real minutes at
 `TIME_SCALE` 4. At 08:00 the page pauses and saves any best. `?mode=peak&seed=7`
@@ -73,15 +81,17 @@ carries the shift you are playing. A bare URL opens the first level you have
 not done; a link with `?mode=` or `?seed=` and no station opens NDLS, so
 replay links from before the ladder still work.
 
-**The score is "held at red".** Trains handled counts trains that left by a
-portal. Delay counts game minutes a train stood outside a portal after it was
+**The score is "held at red".** Four numbers, none blended. Trains handled
+counts trains that left by a portal. Delay counts game minutes a train stood outside a portal after it was
 due, at a red Home, or at a red Starter after its dwell; the dwell itself is
 not delay. The header shows delay per train: the total divided by the trains
 due so far in the shift, so a Light and a Peak shift read on one scale (an
 idle shift on seed 1: 50.8 min per train over 14 in Light, 48.1 over 25 in
-Peak). Put-backs counts routes cancelled after a train took them or while
-one ran up to the entry signal. The interlocking prevents collisions, so the
-score has no incidents.
+Peak). On time counts trains held 5 minutes or less
+(`ON_TIME_S`, assumed), out of the trains due so far; the mean says how bad,
+the count says how many. Put-backs counts routes cancelled after a train took
+them or while one ran up to the entry signal. The interlocking prevents
+collisions, so the score has no incidents.
 
 ## The things most signalling games get wrong
 
@@ -178,9 +188,38 @@ colours a meaning (`research/control-rooms.md` TR-05). A point's leg that
 is not lying is broken for 6 px at the switch; that look is assumed. The
 page is dark only.
 
+**Every train has a side in and a side out, and the rack is sorted by what
+needs you first.** The idea is from the game Rail Route (`research/rail-route.md`),
+which names each train's route end to end. Here a train that comes in from
+the south is booked out to the north, and the interlocking refuses a route
+that leads the wrong way (`WrongLine`, with its line named). At NDLS the
+refusal cannot fire: every Starter route leads to the far side (228 north to
+south, 228 south to north, 0 back) and no train reverses, so the test that
+counts it found 173 of 173 departures crossed the throat over Light, Normal
+and Peak on seeds 1 to 3 and 0 wrong-line requests. It can fire at Delhi
+Sarai Rohilla, the one yard with a berth that leads out both ways. The rack
+lists held trains first (longest held), then offers (longest waiting), then
+dwells (least time left), and the guide names the first row. Exits that the
+interlocking would refuse are greyed before the click, by the same function
+that refuses them: the fuzz checked `check` against `request` on every
+request. What was not taken from Rail Route: track building and money (the
+yard is OpenStreetMap's), a points score (the four numbers stay four), queued
+routes, and collisions under manual routing. The sides of the 139 trains are
+from RailYatri's pages; 4 pages omit Shivaji Bridge, so those sides are
+inferred (`research/traffic-pool.md` P-211).
+
+**The Timetable shift is the real timetable, and it scores nothing by platform.**
+The 18 trains RailYatri lists at NDLS from 06:30 to 08:00 arrive at their
+listed minute less a 5 minute run-in (`RUN_IN_S`, assumed). A train that
+starts here is offered as an empty rake from the side opposite its
+destination, and its dwell ends at its listed departure. The rack shows
+"usual PF 14" and nothing counts a different platform as an error: the list
+gives a usual platform, not a roster (P-203). 12029 and 12031 share a
+platform and a minute but run on different days, so both stay.
+
 ## What is assumed and what is solid
 
-20 constants are tagged in `crates/sim/src/consts.rs`; 19 are `assumed`. The
+23 constants are tagged in `crates/sim/src/consts.rs`; 22 are `assumed`. The
 "What is real" dialog reads the tags from the build, so it cannot drift from
 the code.
 
@@ -195,6 +234,9 @@ the code.
 | — | 30 m fouling length, 180 s block headway, 120 s approach release, 0.3 and 0.5 m/s² | measured fouling marks; NR practice |
 | Panel colours: clear track unlit, set route white, occupied red over any route (`research/panel.md` PN-01 to PN-03, PN-08) | the dim grey for unlit track; white describer boxes; a point's lie and a signal at danger (PN-04 to PN-06) | a photo or drawing of an NDLS panel |
 | Track order and connections on the panel (from the yard) | every drawn length and angle: rows 30 m apart, 45° jogs, throats at 0.35 of true length | — |
+| 18 window trains' listed minutes and usual platforms (RailYatri, records 2019 to 2026; 51902 and 64464 unconfirmed) | the 5 minute run-in before a listed arrival, a 2 minute shortest dwell, a starting rake's 15 minute stand | a published working timetable |
+| Each train's side in and out for 139 trains (RailYatri route pages; P-301 to P-439) | the sides of 4 trains whose pages omit Shivaji Bridge; that the coaching yard is at the north end (P-214 to P-216) | an NDLS track diagram |
+| — | "on time" is 5 minutes held or less; the berthing chart's 10 minutes back and 30 ahead; a waiting train drawn as a dim describer at its portal | a rule from the railway; your play |
 | Ladder stations' track (OpenStreetMap, extract of 2026-11-18) | their trains, all invented; HUK's and NUR's platform numbers, west to east; DEE's ref-less platform 300 m away, dropped as not DEE's (`research/stations.md`) | timetables of the trains that call there |
 | — | `TIME_SCALE` 4, chosen from the soak: 2.0 route decisions per real minute on average, 2.6 in the peak hour | your play |
 
@@ -223,6 +265,13 @@ the code.
   Sahibabad Junction was dropped: Codex's box missed the station.
 - **9 signal heads still slide back** up to 45 px from their post to stay
   44 px from the next; nothing on the panel shows the post itself.
+- **The Timetable shift is 18 trains in 90 minutes.** It reads the 06:30 to
+  08:00 window only, and its run-in and dwell figures are assumed. A later
+  window needs the same RailYatri read.
+- **A side is a booking, not a track.** No NDLS line carries a direction tag
+  (15 of 765 ways in the wide box do, the nearest 3.2 km from the south
+  portals), so the interlocking refuses a wrong side but not a wrong line
+  beyond the portal (P-218, P-219).
 - **The 144 yard edges are stubs.** They need 65 rows and form an ordering
   cycle; no train runs on them.
 - **Platforms 15 and 16 are not worked.** Their only arrivals came from the
@@ -241,8 +290,11 @@ carry the same licence. The traffic research lives in `research/`, one ledger
 row per fact, with its source.
 
 The page stores your bests, per field and per mode, in
-`localStorage` under `cabin.v1` (schema 2; a schema 1 delay best was a shift total, and the
-migration keeps it under `v1_delay_totals` rather than show it as a per-train best). An unreadable or future-version
+`localStorage` under `cabin.v1` (schema 4). A schema 1 delay best was a shift
+total, so that migration keeps it under `v1_delay_totals`; schema 3 to 4 changed
+what every best means once "on time" joined the score, so it keeps the old
+bests under `v2_bests` and starts `bests` empty. A schema 2 store passes
+through 2 to 3 to 4 (`rr_b4_on_time.rs` seeds one). An unreadable or future-version
 copy is kept under `cabin.v1.corrupt` and a banner says so. A theme saved
 before the look went dark only (2026-11-19) stays in the store, unread. A
 migrated store is written back on load. It sends nothing

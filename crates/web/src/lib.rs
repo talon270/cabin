@@ -14,13 +14,14 @@
 //! JavaScript, draw calls go out to a Canvas 2D context. No game rule lives
 //! here; if it would matter in a headless test, it belongs in `cabin-sim`.
 
-use cabin_sim::consts::{SHIFT_LEN_S, SHIFT_START_S, TICK_HZ, TIME_SCALE};
+use cabin_sim::consts::{RUN_IN_S, SHIFT_LEN_S, SHIFT_START_S, TICK_HZ, TIME_SCALE};
 use cabin_sim::interlock::Aspect;
 use cabin_sim::route::{Exit, Lie, Res, RouteId, SignalId};
 use cabin_sim::traffic::{Mode, NDLS_TRAFFIC, Profile};
 use cabin_sim::yard::{Kind, SignalKind, Yard};
 use cabin_sim::{Action, World, level};
-use std::collections::HashSet;
+use cabin_sim::train::TrainId;
+use std::collections::{BTreeMap, HashSet};
 use wasm_bindgen::prelude::*;
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement};
 
@@ -28,6 +29,9 @@ mod schematic;
 
 /// Zoom limits in CSS px per panel metre. 0.1 shows the 2.3 km yard in
 /// 230 px; 10 puts two neighbouring platform tracks 400 px apart.
+/// Radius of the ring a hovered rack row puts on its train, CSS px.
+const LIT_RING_PX: f64 = 22.0;
+
 const ZOOM_MIN: f64 = 0.1;
 const ZOOM_MAX: f64 = 10.0;
 /// Log-zoom per wheel pixel. One mouse notch (100 px) zooms by e^0.2 = 1.22x.
@@ -168,6 +172,9 @@ struct Camera {
     /// Where a drag would have put the centre with no edges; the drawn
     /// centre is this, rubber-banded. None when no drag is under way.
     raw: Option<(f64, f64)>,
+    /// Where the Show button sent the centre: the edge spring pulls to it
+    /// instead of to the yard, until it arrives or a drag takes over.
+    go: Option<(f64, f64)>,
     fitted: bool,
 }
 
@@ -233,6 +240,9 @@ pub struct App {
     /// frames so no fraction of a tick is lost.
     owed: f64,
     paused: bool,
+    /// Game seconds per real second, one of SPEEDS. Changes how fast game
+    /// time runs and nothing else: the sim steps whole ticks either way.
+    speed: f64,
     /// The entry signal clicked first, and the route under the pointer.
     sel: Option<SignalId>,
     /// The signal the page's next-step line points at; ringed dashed.
@@ -243,6 +253,12 @@ pub struct App {
     status: String,
     refused: bool,
     status_seq: u32,
+    /// The tick each train was first seen held at a red signal. The sim
+    /// keeps no per-train held time yet (plan B4), so the rack's order
+    /// uses this; it is exact to one frame, which is under a second.
+    held_since: BTreeMap<TrainId, u64>,
+    /// The rack row under the pointer, `t<train>` or `o<portal>`: ringed.
+    lit: Option<String>,
 }
 
 fn bounds<'a>(pts: impl Iterator<Item = &'a (f64, f64)>) -> (f64, f64, f64, f64) {
@@ -251,6 +267,40 @@ fn bounds<'a>(pts: impl Iterator<Item = &'a (f64, f64)>) -> (f64, f64, f64, f64)
 
 fn mmss(s: u64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// A Timetable train's listed record (PLAN-railroute.md B3): its usual
+/// platform, its listed time as HH:MM, and which time that is, the
+/// departure if it has one. None for any other train. The PF is a usual
+/// platform, never a roster (P-203): it is shown and never scored.
+fn listed(w: &World, k: Option<usize>) -> Option<(String, &'static str, String)> {
+    let b = k.and_then(|k| w.booking(k))?;
+    let hm = |s: u32| format!("{:02}:{:02}", s / 3600, s / 60 % 60);
+    let (kind, at) = match (b.arr_s, b.dep_s) {
+        (_, Some(d)) => ("dep", d),
+        (Some(a), None) => ("arr", a),
+        (None, None) => return None,
+    };
+    Some((b.pf.clone(), kind, hm(at)))
+}
+
+/// A rack row's text field with `, usual PF 14, dep 07:40` added for a
+/// Timetable train.
+fn with_listed(row: String, l: Option<(String, &'static str, String)>) -> String {
+    let Some((pf, kind, at)) = l else { return row };
+    let mut f: Vec<String> = row.split('\t').map(String::from).collect();
+    if let Some(text) = f.get_mut(3) {
+        *text = format!("{text}, usual PF {pf}, {kind} {at}");
+    }
+    f.join("\t")
+}
+
+/// A describer's text: number, side out, and for a Timetable train its
+/// listed time and usual platform ("12011 N 07:40 usual PF 2").
+fn describer(number: String, out: Option<char>, l: Option<(String, &'static str, String)>) -> String {
+    let side = out.map_or(String::new(), |c| format!(" {c}"));
+    let book = l.map_or(String::new(), |(pf, _, at)| format!(" {at} usual PF {pf}"));
+    format!("{number}{side}{book}")
 }
 
 /// The sim's constants, read from their own source so the "what is real"
@@ -334,7 +384,7 @@ impl App {
         for r in world.lock.routes() {
             from[r.entry].push(r.id);
         }
-        let cam = Camera { cx: 0.0, cy: 0.0, vx: 0.0, vy: 0.0, z: 0.0, zt: 0.0, vz: 0.0, pivot: None, raw: None, fitted: false };
+        let cam = Camera { cx: 0.0, cy: 0.0, vx: 0.0, vy: 0.0, z: 0.0, zt: 0.0, vz: 0.0, pivot: None, raw: None, go: None, fitted: false };
         Ok(App {
             world,
             seed,
@@ -353,12 +403,15 @@ impl App {
             dpr: 1.0,
             owed: 0.0,
             paused: false,
+            speed: TIME_SCALE,
             sel: None,
             hint: None,
             preview: None,
             status: String::new(),
             refused: false,
             status_seq: 0,
+            held_since: BTreeMap::new(),
+            lit: None,
         })
     }
 
@@ -376,10 +429,11 @@ impl App {
         // A hidden tab sends one long frame; a tenth of a second at most.
         let dt = (real_ms / 1000.0).clamp(0.0, 0.1);
         if !self.paused {
-            self.owed += dt * TIME_SCALE * f64::from(TICK_HZ);
+            self.owed += dt * self.speed * f64::from(TICK_HZ);
             let n = self.owed.floor();
             self.owed -= n;
             self.world.step_ticks(n as u32);
+            self.track_held();
         }
         self.spring(dt, reduce);
         self.draw(&pal);
@@ -409,11 +463,16 @@ impl App {
             ("Aspects", "assumed", "Red with no route, yellow when the exit signal is red, green otherwise. The ledger does not settle a Starter's off aspect.".to_string()),
             if self.world.mode == Some(Mode::Level) {
                 ("Traffic", "invented", format!("{} invented trains, numbered L101 and up, which Indian Railways numbers never use. Their times, portals, rake lengths and dwells are set by the level, not researched.", pool))
+            } else if self.world.mode == Some(Mode::Timetable) {
+                let (n, mid) = self.world.profile.as_ref().map_or((0, 0), |p| (cabin_sim::traffic::timetable(p, SHIFT_START_S, SHIFT_LEN_S).len(), (p.terminating.0 + p.terminating.1) / 2));
+                let (run_in, rake) = (RUN_IN_S / 60, (mid + RUN_IN_S) / 60);
+                ("Timetable", "secondary", format!("The {n} trains with an arrival or departure from 06:30 to 08:00 as RailYatri lists them (records 2019 to 2026; 51902 and 64464 are unconfirmed), at their listed minutes, read {written}. This is the window as one aggregator lists it, not New Delhi on a given day: 12029 and 12031 never run on the same day, and both are here. The side a train comes in by and goes out by is read from the station next to New Delhi on its route; a starting rake comes in from the far side, because no train here reverses. A train is offered {run_in} minutes before its listed arrival, a starting rake {rake} minutes before its departure, and a train with a listed departure dwells until it: those allowances are assumed. The PF is a usual platform, not an allotment: no allotment was found, and nothing scores it."))
             } else {
                 ("Traffic", "secondary", format!("About {p} trains on a busy day, from a 2016 survey of the station's berthing chart (AG18) and the datameet 2016 timetable, read {written}. No figure is from Indian Railways. The {pool} train numbers and names are real; their times are drawn from the seed."))
             },
             ("Score and shift", "assumed", "Three plain numbers, never blended. The shift length, its start and the mode fractions were chosen by you on 2026-11-18; see the constants below.".to_string()),
             ("Panel", "schematic", "Track order and connections are the yard's; lengths and angles are drawn, not measured.".to_string()),
+            ("Berthing chart", "assumed", "Each bar is a stay the sim logged: from the train coming to rest at its platform's Starter to its taking the departure route. The window, 10 minutes back and 30 ahead, is a layout choice. A dashed bar is a Timetable train's listed time on its usual platform, shown and never scored (P-203).".to_string()),
             ("Indications", "primary", "Clear track unlit (drawn dim grey so the layout reads), a set and locked route white, occupied track red over any route: the Indian Railways track-circuit chapter (2023) section 17.2.6 and Signal Engineering Manual section 7.172.2 (research/panel.md PN-01 to PN-03, PN-08). The dim grey and the white describer boxes are not from a source.".to_string()),
             ("Point lie", "assumed", "A point's leg that is not lying is drawn broken at the switch. A real panel shows the lie, but how it looks was not found (PN-04, PN-05).".to_string()),
         ]
@@ -432,7 +491,14 @@ impl App {
     }
 
     pub fn time_scale(&self) -> f64 {
-        TIME_SCALE
+        self.speed
+    }
+
+    /// Pick 1, 2 or 4 game seconds per real second; any other value is ignored.
+    pub fn set_time_scale(&mut self, x: f64) {
+        if [1.0, 2.0, 4.0].contains(&x) {
+            self.speed = x;
+        }
     }
 
     /// Game seconds since the shift began.
@@ -470,12 +536,12 @@ impl App {
         vec![f64::from(SHIFT_START_S), f64::from(SHIFT_START_S + SHIFT_LEN_S)]
     }
 
-    /// The three numbers and whether the shift is over: `[handled, delay
-    /// in game minutes per train due, put-backs, over 0 or 1]`. Practice
-    /// keeps them at 0.
+    /// The three numbers, whether the shift is over, and the on-time count:
+    /// `[handled, delay in game minutes per train due, put-backs, over 0 or
+    /// 1, trains on time, trains due]`. Practice keeps them at 0.
     pub fn score(&self) -> Vec<f64> {
         let s = &self.world.score;
-        vec![f64::from(s.handled), s.delay_per_train(), f64::from(s.put_backs), f64::from(u8::from(s.over.is_some()))]
+        vec![f64::from(s.handled), s.delay_per_train(), f64::from(s.put_backs), f64::from(u8::from(s.over.is_some())), f64::from(s.on_time()), f64::from(s.due)]
     }
 
     pub fn paused(&self) -> bool {
@@ -495,6 +561,7 @@ impl App {
         let (rx, ry) = self.cam.raw.unwrap_or((self.cam.cx, self.cam.cy));
         let (rx, ry) = (rx - dx / s, ry + dy / s);
         self.cam.raw = Some((rx, ry));
+        self.cam.go = None;
         let (u0, u1, v0, v1) = self.all;
         self.cam.cx = band(rx, u0, u1, self.w / s);
         self.cam.cy = band(ry, v0, v1, self.h / s);
@@ -656,55 +723,192 @@ impl App {
         self.sel.map_or(String::new(), |s| self.world.yard.signals[s].name.clone())
     }
 
-    /// The chosen entry's routes, one row each: `id \t exit \t set`, where
-    /// `set` is 1 for the route set now. The page lays them out as buttons.
+    /// The chosen entry's routes, one row each: `id \t exit \t set \t why`,
+    /// where `set` is 1 for the route set now and `why` is the refusal a click
+    /// would get, or "". It comes from `Interlocking::check`, the same test
+    /// `request` runs, so the page greys what the click would refuse. The
+    /// page lays the rows out as buttons.
     pub fn exits(&self) -> Vec<String> {
         let Some(s) = self.sel else { return Vec::new() };
         let set = self.set_from(s);
         self.from[s]
             .iter()
-            .map(|&r| format!("{r}\t{}\t{}", self.world.exit_name(self.world.lock.routes()[r].exit), u8::from(set == Some(r))))
+            .map(|&r| {
+                let route = &self.world.lock.routes()[r];
+                let why = if set == Some(r) {
+                    String::new()
+                } else {
+                    self.world.check_route(route.entry, route.exit).err().map_or(String::new(), |e| self.world.why(Action::SetRoute { entry: route.entry, exit: route.exit }, e))
+                };
+                format!("{r}\t{}\t{}\t{why}", self.world.exit_name(route.exit), u8::from(set == Some(r)))
+            })
             .collect()
     }
 
     /// The rack, one row per line: `bay \t key \t name \t text \t action \t
     /// arg \t title`. Bays are `due`, `platform`, `depart`. Actions: `accept`
     /// (arg: portal id), `route` (arg: signal name), or empty. `title` is
-    /// the train's full name, or "".
+    /// the train's full name, or "". Keys are `o<portal>` for an offer and
+    /// `t<train>` for a train, the two `show` and `light` take.
+    ///
+    /// Rows come most urgent first (plan A4): trains held at a red signal,
+    /// longest held first; then offers, longest waiting first; then dwells,
+    /// least time left first; then trains running in or out. The page keeps
+    /// this order inside each bay, and its guide names the first row it
+    /// needs, so the guide follows the same order.
     pub fn rack(&self) -> Vec<String> {
         let w = &self.world;
         let y = &w.yard;
         let hz = u64::from(TICK_HZ);
-        let mut rows = Vec::new();
+        // (rank, sort within rank, row): lower first.
+        let mut rows: Vec<(u8, i64, String)> = Vec::new();
         for (&p, q) in &w.offers {
             if let Some(o) = q.front() {
                 let behind = if q.len() > 1 { format!(", {} more behind", q.len() - 1) } else { String::new() };
                 let (number, title) = w.offer_name(o);
                 let number = if number.is_empty() { "Offer".to_string() } else { number };
-                rows.push(format!("due\to{p}\t{number}\toffered at {}, waiting {}{behind}\taccept\t{p}\t{title}", y.portals[p].name, mmss((w.tick - o.since) / hz)));
+                let waited = w.tick - o.since;
+                let row = format!("due\to{p}\t{number}\toffered at {}, waiting {}{behind}\taccept\t{p}\t{title}", y.portals[p].name, mmss(waited / hz));
+                rows.push((1, -(waited as i64), with_listed(row, listed(w, o.train))));
             }
         }
         for (&id, t) in &w.trains {
             let name = w.train_name(id);
             let sig = |s: SignalId| y.signals[s].name.clone();
             let plat = |s: SignalId| y.signals[s].platform.map_or(String::new(), |k| format!("P{} ", y.platforms[k].name));
-            let row = match (t.leaving, t.next_signal) {
-                (Some(p), _) => format!("depart\tt{id}\t{name}\tleaving by {}\t\t", y.portals[p].name),
+            let (rank, key, row) = match (t.leaving, t.next_signal) {
+                (Some(p), _) => (3, 0, format!("depart\tt{id}\t{name}\tleaving by {}\t\t", y.portals[p].name)),
                 (None, Some(s)) if y.signals[s].kind == SignalKind::Home => {
                     // Set but not yet taken: the train moves on the next tick.
                     let need = if w.lock.takeable(s).is_some() { "route set" } else { "needs a route" };
-                    format!("due\tt{id}\t{name}\tat {}, {need}\troute\t{}", sig(s), sig(s))
+                    (0, 0, format!("due\tt{id}\t{name}\tat {}, {need}\troute\t{}", sig(s), sig(s)))
                 }
                 (None, Some(s)) => match t.dwell_until {
-                    None => format!("due\tt{id}\t{name}\trunning in to {}({})\t\t", plat(s), sig(s)),
-                    Some(u) if w.tick < u => format!("platform\tt{id}\t{name}\t{}dwell, {} left\troute\t{}", plat(s), mmss((u - w.tick).div_ceil(hz)), sig(s)),
-                    Some(u) => format!("depart\tt{id}\t{name}\t{}ready {} ago, needs a route\troute\t{}", plat(s), mmss((w.tick - u) / hz), sig(s)),
+                    None => (3, 0, format!("due\tt{id}\t{name}\trunning in to {}({})\t\t", plat(s), sig(s))),
+                    Some(u) if w.tick < u => (2, (u - w.tick) as i64, format!("platform\tt{id}\t{name}\t{}dwell, {} left\troute\t{}", plat(s), mmss((u - w.tick).div_ceil(hz)), sig(s))),
+                    Some(u) => (0, 0, format!("depart\tt{id}\t{name}\t{}ready {} ago, needs a route\troute\t{}", plat(s), mmss((w.tick - u) / hz), sig(s))),
                 },
                 (None, None) => continue,
             };
-            rows.push(format!("{row}\t{}", w.train_title(id)));
+            // A held train is rank 0 whichever its row says; one that is
+            // not held yet (just arrived, or its route is set) sorts last
+            // among them.
+            let (rank, key) = if rank == 0 {
+                let since = self.held_since.get(&id).copied().unwrap_or(w.tick);
+                (0, -((w.tick - since) as i64))
+            } else {
+                (rank, key)
+            };
+            rows.push((rank, key, with_listed(format!("{row}\t{}", w.train_title(id)), listed(w, w.label(id)))));
+        }
+        rows.sort_by_key(|r| (r.0, r.1));
+        rows.into_iter().map(|r| r.2).collect()
+    }
+
+    /// The side a rack row's train is booked out on, as a word ("north"),
+    /// or "" for a train with none. `key` is a rack key, `o<portal>` or
+    /// `t<train>`. The guide names it when it asks for a route out.
+    pub fn side_out(&self, key: &str) -> String {
+        let w = &self.world;
+        let out = match key.strip_prefix('o').and_then(|k| k.parse::<usize>().ok()) {
+            Some(p) => w.offers.get(&p).and_then(|q| q.front()).and_then(|o| o.out),
+            None => key.strip_prefix('t').and_then(|k| k.parse::<TrainId>().ok()).and_then(|id| w.trains.get(&id)).and_then(|t| t.out),
+        };
+        out.map_or(String::new(), |c| cabin_sim::side_name(c).to_string())
+    }
+
+    /// The next `n` trains not yet offered, one row each: `number \t due in
+    /// game seconds after midnight \t portal`. The portal's first letter is
+    /// its side.
+    pub fn upcoming(&self, n: usize) -> Vec<String> {
+        let w = &self.world;
+        w.upcoming(n)
+            .into_iter()
+            .map(|(tick, p, o)| {
+                let number = w.offer_name(&o).0;
+                format!("{}\t{}\t{}", if number.is_empty() { "Train".to_string() } else { number }, u64::from(SHIFT_START_S) + tick / u64::from(TICK_HZ), w.yard.portals[p].name)
+            })
+            .collect()
+    }
+
+    /// The platforms' names, top of the panel first: the rows of the berthing
+    /// chart run in the order the panel draws them (Rail Route keeps map
+    /// order, RR-35). Panel v grows up, so the larger v is higher; a tie
+    /// goes left to right.
+    pub fn berth_platforms(&self) -> Vec<String> {
+        let y = &self.world.yard;
+        let mid = |k: usize| {
+            let s = &self.shapes[y.platforms[k].edge];
+            s[s.len() / 2]
+        };
+        let mut order: Vec<usize> = (0..y.platforms.len()).collect();
+        order.sort_by(|&a, &b| mid(b).1.total_cmp(&mid(a).1).then(mid(a).0.total_cmp(&mid(b).0)));
+        order.into_iter().map(|k| y.platforms[k].name.clone()).collect()
+    }
+
+    /// The berthing chart's bars, one row each: `platform \t key \t number \t
+    /// from \t to \t dwell_end \t state \t starter`, times in game seconds
+    /// after midnight. States: `done` (a stay that ended), `berthed` (stands,
+    /// dwell not over), `held` (stands past its dwell with somewhere to go),
+    /// `booked` (a Timetable train's listed time on its usual platform, B3:
+    /// shown and never scored, P-203). `key` is the rack key of a train on
+    /// the yard, or "". Stays that ended before `from_s`, and bookings that
+    /// begin after `to_s`, are left out.
+    pub fn berths(&self, from_s: f64, to_s: f64) -> Vec<String> {
+        let w = &self.world;
+        let y = &w.yard;
+        let hz = f64::from(TICK_HZ);
+        let clock = |t: u64| f64::from(SHIFT_START_S) + t as f64 / hz;
+        let now = clock(w.tick);
+        let mut rows = Vec::new();
+        for b in &w.berths {
+            let to = b.to.map_or(now, clock);
+            if to < from_s {
+                continue;
+            }
+            let t = w.trains.get(&b.train);
+            let state = match (b.to, t) {
+                (Some(_), _) => "done",
+                (None, Some(t)) if w.held(t) => "held",
+                (None, _) => "berthed",
+            };
+            let key = if t.is_some() { format!("t{}", b.train) } else { String::new() };
+            rows.push(format!("{}\t{key}\t{}\t{}\t{}\t{}\t{state}\t{}", y.platforms[b.platform].name, w.train_name(b.train), clock(b.from), to, clock(b.dwell_until), y.signals[b.starter].name));
+        }
+        // Booked: trains not yet berthed, from the listed record of a
+        // Timetable shift. A train with no arrival stands its rake time
+        // (the offer's dwell) before its departure.
+        let offered = w.offers.iter().flat_map(|(&p, q)| q.iter().map(move |o| (p, *o)));
+        for (_, o) in offered.chain(w.upcoming(usize::MAX).into_iter().map(|(_, p, o)| (p, o))) {
+            let Some(b) = o.train.and_then(|k| w.booking(k)) else { continue };
+            let stay = f64::from(o.dwell_s);
+            let (a, d) = match (b.arr_s, b.dep_s) {
+                (Some(a), Some(d)) => (f64::from(a), f64::from(d)),
+                (Some(a), None) => (f64::from(a), f64::from(a) + stay),
+                (None, Some(d)) => (f64::from(d) - stay, f64::from(d)),
+                (None, None) => continue,
+            };
+            if d >= from_s && a <= to_s && y.platforms.iter().any(|p| p.name == b.pf) {
+                rows.push(format!("{}\t\t{}\t{a}\t{d}\t{d}\tbooked\t", b.pf, w.offer_name(&o).0));
+            }
         }
         rows
+    }
+
+    /// Ring the rack row `key` on the panel and draw its set route, or ring
+    /// nothing when `key` is "".
+    pub fn light(&mut self, key: &str) {
+        self.lit = (!key.is_empty()).then(|| key.to_string());
+    }
+
+    /// Send the camera to the rack row `key`: the offered train's portal or
+    /// the train's head. The edge spring carries it, so a drag takes over.
+    pub fn show(&mut self, key: &str) {
+        if let Some(at) = self.row_panel_xy(key) {
+            self.cam.go = Some(at);
+            self.cam.raw = None;
+            self.cam.pivot = None;
+        }
     }
 
     /// Commands for the menu: `kind \t id \t title`. Kinds: `route`,
@@ -740,6 +944,12 @@ impl App {
         let s = &self.shapes[p.edge];
         let (sx, sy) = self.to_screen(s[s.len() / 2].0, s[s.len() / 2].1);
         vec![sx, sy]
+    }
+
+    /// Test hook: the platforms' names in yard order, as `platform_screen`
+    /// indexes them.
+    pub fn platform_names(&self) -> Vec<String> {
+        self.world.yard.platforms.iter().map(|p| p.name.clone()).collect()
     }
 
     pub fn platform_count(&self) -> usize {
@@ -882,6 +1092,7 @@ impl App {
     /// would over many frames. It steps the same sim; it changes no rule.
     pub fn skip(&mut self, game_s: f64) {
         self.world.step_ticks((game_s * f64::from(TICK_HZ)).round() as u32);
+        self.track_held();
     }
 }
 
@@ -907,6 +1118,29 @@ impl App {
             None => format!("{name}: click an exit, or Esc to clear."),
         };
         self.say(msg, false);
+    }
+
+    /// Remember when each train was first seen held; forget the rest.
+    fn track_held(&mut self) {
+        let w = &self.world;
+        self.held_since.retain(|id, _| w.trains.get(id).is_some_and(|t| w.held(t)));
+        for (&id, t) in &w.trains {
+            if w.held(t) {
+                self.held_since.entry(id).or_insert(w.tick);
+            }
+        }
+    }
+
+    /// A rack row's place on the panel, in panel metres.
+    fn row_panel_xy(&self, key: &str) -> Option<(f64, f64)> {
+        let w = &self.world;
+        if let Some(p) = key.strip_prefix('o').and_then(|k| k.parse::<usize>().ok()) {
+            return self.schematic.node[w.yard.portals.get(p)?.node];
+        }
+        let id: TrainId = key.strip_prefix('t')?.parse().ok()?;
+        let b = w.occupancy().bodies.remove(&id)?;
+        let e = &w.yard.edges[b.head.0];
+        Some(at_metres(&self.shapes[b.head.0], e.len, b.head.1).0)
     }
 
     /// The route set from signal `s` that no train has passed the entry of.
@@ -1055,9 +1289,10 @@ impl App {
             return;
         }
         let (u0, u1, v0, v1) = self.all;
-        let (tx, ty) = (c.cx.clamp(u0, u1), c.cy.clamp(v0, v1));
+        let (tx, ty) = c.go.unwrap_or((c.cx.clamp(u0, u1), c.cy.clamp(v0, v1)));
         if reduce {
             (c.cx, c.cy, c.vx, c.vy) = (tx, ty, 0.0, 0.0);
+            c.go = None;
             return;
         }
         let mut left = dt;
@@ -1074,6 +1309,7 @@ impl App {
         let px = 0.01 / c.z.exp();
         if (tx - c.cx).abs() < px && (ty - c.cy).abs() < px {
             (c.cx, c.cy, c.vx, c.vy) = (tx, ty, 0.0, 0.0);
+            c.go = None;
         }
     }
 
@@ -1290,7 +1526,11 @@ impl App {
             self.stroke(&self.shapes[e]);
         }
 
-        // Describers: each train's number in a filled box above its head.
+        // Describers: each train's number and its side out ("12011 N") in a
+        // filled box above its head; in a Timetable shift, its listed time
+        // and usual PF too ("12011 N 07:40 usual PF 2", plan A7 and B3). Text, not a colour: the VDU colours
+        // carry sourced meanings, and no source gives a describer one
+        // (research/panel.md IN-10).
         ctx.set_font("700 11px ui-monospace, \"JetBrains Mono\", \"DejaVu Sans Mono\", monospace");
         ctx.set_text_align("center");
         ctx.set_text_baseline("middle");
@@ -1298,7 +1538,7 @@ impl App {
             let e = &y.edges[b.head.0];
             let ((u, v), _) = at_metres(&self.shapes[b.head.0], e.len, b.head.1);
             let (x, yy) = self.to_screen(u, v);
-            let name = w.train_name(id);
+            let name = describer(w.train_name(id), w.trains[&id].out, listed(w, w.label(id)));
             // Monospace: 0.6 em a character, so no text measuring is needed.
             let half = name.chars().count() as f64 * 6.6 / 2.0 + 4.0;
             let top = yy - 24.0;
@@ -1306,6 +1546,41 @@ impl App {
             ctx.fill_rect(x - half, top, 2.0 * half, 15.0);
             ctx.set_fill_style_str(&p.bg);
             let _ = ctx.fill_text(&name, x, top + 8.0);
+        }
+
+        // An offered train waits outside: its number in a dim box at the
+        // portal's end, so it shows on the panel as well as in the rack. The
+        // dim treatment is not from a source (research/panel.md IN-10).
+        for (&portal, q) in &w.offers {
+            let Some(o) = q.front() else { continue };
+            let number = w.offer_name(o).0;
+            if number.is_empty() {
+                continue;
+            }
+            let number = describer(number, o.out, listed(w, o.train));
+            let (x, yy) = self.portal_xy(portal);
+            let half = number.chars().count() as f64 * 6.6 / 2.0 + 4.0;
+            ctx.set_fill_style_str(&p.dim);
+            ctx.fill_rect(x - half, yy - 24.0, 2.0 * half, 15.0);
+            ctx.set_fill_style_str(&p.bg);
+            let _ = ctx.fill_text(&number, x, yy - 24.0 + 8.0);
+        }
+
+        // The rack row under the pointer: its train ringed, and the route it
+        // holds drawn in the ink colour over the white one. No new colour.
+        if let Some((x, yy)) = self.lit.as_deref().and_then(|k| self.row_panel_xy(k)).map(|(u, v)| self.to_screen(u, v)) {
+            ctx.set_stroke_style_str(&p.fg);
+            ctx.set_line_width(2.0);
+            let key = self.lit.as_deref().unwrap_or("");
+            let route = key.strip_prefix('t').and_then(|k| k.parse::<TrainId>().ok()).and_then(|id| w.trains.get(&id)).and_then(|t| t.route);
+            if let Some(r) = route {
+                let _ = ctx.set_line_dash(&js_sys::Array::of2(&JsValue::from(6.0), &JsValue::from(5.0)));
+                for &e in &w.lock.routes()[r].path {
+                    self.stroke(&self.shapes[e]);
+                }
+                let _ = ctx.set_line_dash(&js_sys::Array::new());
+            }
+            self.ring(x, yy - 8.0, LIT_RING_PX);
         }
 
         // Choice: the entry ringed solid, its exits ringed dashed, the one

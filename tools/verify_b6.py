@@ -105,7 +105,7 @@ def skip_until(pg, pred, max_s=3600, step=5):
 
 def click_rack(pg, key: str):
     frames(pg)
-    pg.locator(f'.bay .row[data-key="{key}"] button').click()
+    pg.locator(f'.bay .row[data-key="{key}"] button:not(.show)').click()
     frames(pg)
 
 
@@ -119,7 +119,7 @@ def run_one(b, seed: int) -> None:
     ctx, pg, errs, reqs = open_page(b, f"?seed={seed}")
     offers = [r for r in rack(pg) if r[4] == "accept"]
     check(len(offers) == 1, f"seed {seed}: one train offered at the start ({[r[3] for r in offers]})")
-    pg.locator(f'.bay .row[data-key="{offers[0][1]}"] button').click()
+    pg.locator(f'.bay .row[data-key="{offers[0][1]}"] button:not(.show)').click()
     st = status(pg)
     check("accepted" in st and app(pg, "a.train_count()") == 1, f"seed {seed}: Accept clicked in the rack: '{st}'")
     tid = next(r[1] for r in rack(pg) if r[1].startswith("t"))
@@ -136,7 +136,7 @@ def run_one(b, seed: int) -> None:
     exits = [r.split("\t") for r in app(pg, "a.exits()")]
     check(len(exits) == pg.locator("#exits button").count() and exits, f"seed {seed}: {len(exits)} exits shown as buttons")
     starter = None
-    for rid, name, _ in exits:
+    for rid, name, *_ in exits:
         if not name.startswith("P"):
             continue
         st_name = name.split("(")[1].rstrip(")")
@@ -231,7 +231,7 @@ def refusals(b) -> None:
     # A train in; ApproachLocked, Occupied, TrainPastSignal and
     # NoLineClear, in the order play reaches them.
     offer = next(r for r in rack(pg) if r[4] == "accept")
-    pg.locator(f'.bay .row[data-key="{offer[1]}"] button').click()
+    pg.locator(f'.bay .row[data-key="{offer[1]}"] button:not(.show)').click()
     tid = next(r[1] for r in rack(pg) if r[1].startswith("t"))
     home = train_row(pg, tid)[5]
 

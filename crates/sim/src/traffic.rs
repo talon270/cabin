@@ -1,8 +1,10 @@
 //! CABIN · TRAFFIC
 //!   · Profile: data/ndls.traffic, baked by cabin-osm from the sourced
 //!     data/ndls.traffic.toml; hourly rates, sides, class mix, dwells, pool
-//!   · Mode: Practice (2 to 6 trains, no score), Light, Normal, Peak
+//!   · Mode: Practice (2 to 6 trains, no score), Light, Normal, Peak,
+//!     Timetable
 //!   · schedule: one shift's trains, generated whole from the seed
+//!   · timetable: the listed trains of the shift's window, at their minutes
 //!
 //! The schedule is a generated timetable, not a Poisson stream. Each hour
 //! gets the busy day's count for that hour times the mode's fraction,
@@ -18,7 +20,7 @@
 //! the pool (research/traffic.md).
 
 use crate::Rng;
-use crate::consts::{LIGHT_FRACTION, NORMAL_FRACTION, PEAK_FRACTION, PRACTICE_MAX, PRACTICE_MIN, PRACTICE_SPREAD_S};
+use crate::consts::{LIGHT_FRACTION, NORMAL_FRACTION, PEAK_FRACTION, PRACTICE_MAX, PRACTICE_MIN, PRACTICE_SPREAD_S, RUN_IN_S, TIMETABLE_MIN_DWELL_S};
 
 /// The profile the game ships with, baked into the build.
 pub const NDLS_TRAFFIC: &str = include_str!("../../../data/ndls.traffic");
@@ -39,6 +41,45 @@ pub struct PoolTrain {
     pub len_m: f64,
     pub through: bool,
     pub name: String,
+    /// Its listed record, from the `book` line; None for a level's train.
+    pub book: Option<Booking>,
+}
+
+/// One train's record as RailYatri lists it (research/traffic-pool.md
+/// section A and G). `secondary` at best: an aggregator, not a roster.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Booking {
+    /// Listed arrival and departure, game seconds after midnight. A train
+    /// that starts here has no arrival; one that terminates, no departure.
+    pub arr_s: Option<u32>,
+    pub dep_s: Option<u32>,
+    /// The usual platform, "" if unlisted. Never a roster (P-203).
+    pub pf: String,
+    /// Station codes of its first and last stops.
+    pub from: String,
+    pub to: String,
+    /// The sourced sides only: in for a train that comes in, out for one
+    /// that goes out (P-209 to P-216).
+    pub side_in: Option<char>,
+    pub side_out: Option<char>,
+    /// Days of running, "daily" or names joined by commas ("Mon,Fri").
+    pub days: String,
+}
+
+impl Booking {
+    /// The side the train is offered at: its listed side in, or for a
+    /// starting rake the far side from its listed side out. At NDLS every
+    /// Starter route leads away from the side its train came in by, and the
+    /// game has no shunting (PLAN-railroute.md A1), so a rake that came from
+    /// the yard end could not leave on that end.
+    pub fn side(&self) -> Option<char> {
+        self.side_in.or(self.side_out.map(|c| if c == 'N' { 'S' } else { 'N' }))
+    }
+
+    /// Runs on `day` ("Mon" to "Sun").
+    pub fn runs_on(&self, day: &str) -> bool {
+        self.days == "daily" || self.days.split(',').any(|d| d == day)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -59,6 +100,7 @@ impl Profile {
     pub fn parse(text: &str) -> Result<Profile, String> {
         let mut p = Profile { written: String::new(), hourly: [0; 24], north_share: -1.0, through_share: -1.0, terminating: (0, 0), classes: Vec::new(), pool: Vec::new() };
         let mut pending: Vec<(usize, Vec<&str>, String)> = Vec::new();
+        let mut books: Vec<(usize, Vec<&str>)> = Vec::new();
         for (i, line) in text.lines().enumerate() {
             let bad = |what: &str| format!("ndls.traffic line {}: {what}", i + 1);
             let f: Vec<&str> = line.split_whitespace().collect();
@@ -80,6 +122,7 @@ impl Profile {
                 // Classes come first in the file, but resolve after the loop
                 // so the order of lines does not matter.
                 Some("train") if f.len() >= 6 => pending.push((i, f[..5].to_vec(), f[5..].join(" "))),
+                Some("book") if f.len() == 10 => books.push((i, f)),
                 Some(_) => return Err(bad("not a line this format knows")),
             }
         }
@@ -87,7 +130,27 @@ impl Profile {
             let bad = |what: &str| format!("ndls.traffic line {}: {what}", i + 1);
             let class = p.classes.iter().position(|c| c.name == f[2]).ok_or_else(|| bad("unknown class"))?;
             let len_m = f[3].parse::<f64>().map_err(|_| bad("bad length"))?;
-            p.pool.push(PoolTrain { number: f[1].to_string(), class, len_m, through: f[4] == "through", name });
+            p.pool.push(PoolTrain { number: f[1].to_string(), class, len_m, through: f[4] == "through", name, book: None });
+        }
+        for (i, f) in books {
+            let bad = |what: &str| format!("ndls.traffic line {}: {what}", i + 1);
+            let dash = |x: &str| if x == "-" { None } else { Some(x.to_string()) };
+            let time = |x: &str| -> Result<Option<u32>, String> {
+                let Some((h, m)) = dash(x).as_deref().and_then(|t| t.split_once(':')).map(|(h, m)| (h.parse::<u32>(), m.parse::<u32>())) else {
+                    return if x == "-" { Ok(None) } else { Err(bad("expected HH:MM")) };
+                };
+                match (h, m) {
+                    (Ok(h), Ok(m)) if h < 24 && m < 60 => Ok(Some(h * 3600 + m * 60)),
+                    _ => Err(bad("expected HH:MM")),
+                }
+            };
+            let side = |x: &str| match x {
+                "-" => Ok(None),
+                "N" | "S" => Ok(x.chars().next()),
+                _ => Err(bad("a side is N, S or -")),
+            };
+            let t = p.pool.iter_mut().find(|t| t.number == f[1]).ok_or_else(|| bad("names no train"))?;
+            t.book = Some(Booking { arr_s: time(f[2])?, dep_s: time(f[3])?, pf: dash(f[4]).unwrap_or_default(), from: f[5].into(), to: f[6].into(), side_in: side(f[7])?, side_out: side(f[8])?, days: f[9].into() });
         }
         let unit = |x: f64| (0.0..=1.0).contains(&x);
         if !unit(p.north_share) || !unit(p.through_share) || p.terminating.0 == 0 || p.written.is_empty() {
@@ -114,6 +177,10 @@ pub enum Mode {
     /// A ladder level's scripted trains (`level.rs`): scored, never drawn
     /// from the profile, and not one of the shift modes in `ALL`.
     Level,
+    /// The listed trains of the shift's window at their listed minutes
+    /// (`timetable`): scored, the same for every seed but its portals. Not
+    /// in `ALL`, which holds the modes the schedule generates.
+    Timetable,
 }
 
 impl Mode {
@@ -126,11 +193,12 @@ impl Mode {
             Mode::Normal => "normal",
             Mode::Peak => "peak",
             Mode::Level => "level",
+            Mode::Timetable => "timetable",
         }
     }
 
     pub fn parse(s: &str) -> Option<Mode> {
-        Mode::ALL.into_iter().find(|m| m.name() == s)
+        Mode::ALL.into_iter().chain([Mode::Timetable]).find(|m| m.name() == s)
     }
 
     /// The share of the busy day's hourly rate; Practice has none.
@@ -140,7 +208,7 @@ impl Mode {
             Mode::Light => LIGHT_FRACTION,
             Mode::Normal => NORMAL_FRACTION,
             Mode::Peak => PEAK_FRACTION,
-            Mode::Level => 0.0,
+            Mode::Level | Mode::Timetable => 0.0,
         }
     }
 
@@ -158,6 +226,9 @@ pub struct Due {
     /// Index into `Profile::pool`.
     pub train: usize,
     pub dwell_s: u32,
+    /// Its listed departure, game seconds after midnight: the dwell ends
+    /// no sooner. None for a generated train, whose dwell alone decides.
+    pub dep_s: Option<u32>,
 }
 
 /// A distinct stream from any other drawn from the same seed.
@@ -225,5 +296,46 @@ fn draw(p: &Profile, rng: &mut Rng, used: &mut [bool], at_s: u32) -> Due {
     used[train] = true;
     let (lo, hi) = if through { p.classes[class].dwell } else { p.terminating };
     let dwell_s = lo + rng.below((hi - lo + 1) as usize) as u32;
-    Due { at_s, north, train, dwell_s }
+    Due { at_s, north, train, dwell_s, dep_s: None }
+}
+
+/// The Timetable shift (PLAN-railroute.md B3): every pool train whose listed
+/// arrival or departure falls in `start_s..start_s + len_s`, in offer order.
+/// It is the window's trains as one aggregator lists them, not NDLS on a
+/// given day: 12029 and 12031 never run on the same day (P-220), and both
+/// are here.
+///
+/// A train that comes in is offered RUN_IN_S before its listed arrival. A
+/// starting rake must stand at its platform before its listed departure,
+/// for as long as no source gives (P-199); it is offered that long plus
+/// RUN_IN_S before it, taking the midpoint of the terminating dwell, the
+/// one platform time the profile already assumes. No train is offered
+/// before `start_s`. A train with a listed departure dwells until it, and
+/// at least TIMETABLE_MIN_DWELL_S; a terminating one, the midpoint of the
+/// terminating dwell, the same assumed range a generated shift draws from.
+pub fn timetable(p: &Profile, start_s: u32, len_s: u32) -> Vec<Due> {
+    let end_s = start_s + len_s;
+    let mid = (p.terminating.0 + p.terminating.1) / 2;
+    let in_window = |t: Option<u32>| t.is_some_and(|t| (start_s..end_s).contains(&t));
+    let mut due: Vec<Due> = p
+        .pool
+        .iter()
+        .enumerate()
+        .filter_map(|(train, t)| {
+            let b = t.book.as_ref()?;
+            if !in_window(b.arr_s) && !in_window(b.dep_s) {
+                return None;
+            }
+            let at_s = match (b.arr_s, b.dep_s) {
+                (Some(arr), _) => arr.saturating_sub(RUN_IN_S),
+                (None, Some(dep)) => dep.saturating_sub(mid + RUN_IN_S),
+                (None, None) => return None,
+            };
+            let dwell_s = if b.dep_s.is_some() { TIMETABLE_MIN_DWELL_S } else { mid };
+            Some(Due { at_s: at_s.max(start_s), north: b.side()? == 'N', train, dwell_s, dep_s: b.dep_s })
+        })
+        .collect();
+    // Stable: trains offered in the same second keep the pool's order.
+    due.sort_by_key(|d| d.at_s);
+    due
 }

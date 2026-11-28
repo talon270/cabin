@@ -66,6 +66,12 @@ pub const SHIFT_START_S: u32 = 6 * 3600 + 1800;
 /// bests compare like with like.
 pub const SHIFT_LEN_S: u32 = 90 * 60;
 
+/// assumed: the longest a train may be held, in game seconds, and still
+/// count as on time: 5 minutes. No ledger row gives an Indian Railways
+/// punctuality margin; 5 minutes is where a Rail Route train's score reaches
+/// zero (10 points less 2 a minute), a game precedent and not a railway rule.
+pub const ON_TIME_S: u32 = 5 * 60;
+
 /// assumed: Light's share of the busy day's hourly rate (V-12).
 pub const LIGHT_FRACTION: f64 = 0.5;
 
@@ -90,3 +96,15 @@ pub const ACCEL_MS2: f64 = 0.3;
 
 /// assumed: train service braking, m/s².
 pub const BRAKE_MS2: f64 = 0.5;
+
+/// assumed: how long before its listed arrival a Timetable train is
+/// offered at its portal, seconds: the run in from the box edge to the
+/// platform. No source gives it; a 1.5 km run at the 15 to 50 km/h above
+/// takes 2 to 6 minutes (PLAN-railroute.md B3).
+pub const RUN_IN_S: u32 = 5 * 60;
+
+/// assumed: the shortest dwell of a Timetable train with a listed
+/// departure, seconds, when it reaches its platform late: it still stops
+/// this long. The low end of the assumed passenger and EMU halt
+/// (`data/ndls.traffic.toml` dwell_s, P-182, P-183).
+pub const TIMETABLE_MIN_DWELL_S: u32 = 120;

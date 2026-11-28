@@ -7,9 +7,9 @@ button, on "Click <signal> on the panel" it clicks that signal's head, on
 "Choose ..." it clicks the first exit button under the panel. When the line
 says there is nothing to do, `CABIN.app.skip(10)` runs 10 game seconds at
 once, the one exception, so a 90 s dwell does not take 22 real seconds.
-Then: progress is saved under schema 3; the level's button opens level 2; a
+Then: progress is saved under schema 4; the level's button opens level 2; a
 bare URL now opens level 2; level 3 is locked in the command menu until
-level 2 is done; a schema 2 store migrates and keeps its bests; an old
+level 2 is done; a schema 2 store migrates to 4 and archives its bests under v2_bests; an old
 replay link (`?seed=1`) still opens NDLS; no console error, no network
 request. The guide's Hide button hides it, the choice survives a reload,
 and the command menu brings it back. On every station's default view, each
@@ -111,7 +111,7 @@ with sync_playwright() as pw:
     check(any("Press Accept" in s for s in said) and any(re.search(r"Click \S+ on the panel", s) for s in said) and any(s.startswith("Choose") for s in said),
           "the guide named Accept, a signal to click, and an exit to choose")
     st = stored(pg)
-    check(st and st.get("v") == 3 and (st.get("progress") or {}).get("huk", {}).get("done") is True, f"progress saved under schema 3: {st and st.get('progress')}")
+    check(st and st.get("v") == 4 and (st.get("progress") or {}).get("huk", {}).get("done") is True, f"progress saved under schema 4: {st and st.get('progress')}")
     check(app(pg, "a.score()")[0] == 3 and "Level 1 done" in pg.text_content("#msg"), f"3 of 3 handled: {pg.text_content('#msg')!r}")
     pg.screenshot(path=str(OUT / "b10-huk-done.png"))
     pg.locator("#exits button").first.click()
@@ -179,7 +179,7 @@ with sync_playwright() as pw:
     v2 = {"v": 2, "settings": {}, "bests": {"light": {"handled": 4, "delay_per_train": 12.5, "put_backs": 1}}}
     ctx, pg, errs, _ = open_page(b, "", json.dumps(v2))
     st = stored(pg)
-    check(st and st.get("v") == 3 and st.get("progress") == {} and st.get("bests") == v2["bests"], f"a schema 2 store migrates to 3 and keeps its bests: {st}")
+    check(st and st.get("v") == 4 and st.get("progress") == {} and st.get("bests") == {} and st.get("v2_bests") == v2["bests"], f"a schema 2 store migrates to 4 and archives its bests under v2_bests: {st}")
     check(pg.text_content("#brand") == "Cabin · HUK" and not errs, "a migrated profile with no progress opens level 1")
     ctx.close()
 

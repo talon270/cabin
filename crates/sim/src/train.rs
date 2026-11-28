@@ -103,10 +103,19 @@ pub struct Train {
     /// The portal it was offered at; the body reports it while any of the
     /// train is still outside.
     pub from: Option<PortalId>,
+    /// The side it is booked out on, the first letter of a portal's name;
+    /// None for a test's train, which may leave by any portal.
+    pub out: Option<char>,
     /// Game seconds it stands at its platform before it takes a departure.
     pub dwell_s: u32,
     /// The tick its dwell ends, set when it comes to rest at a Starter.
     pub dwell_until: Option<u64>,
+    /// Its listed departure as a tick: the dwell ends no sooner. None but
+    /// in a Timetable shift.
+    pub dep_tick: Option<u64>,
+    /// Ticks this train has been held in the scored shift, its wait outside
+    /// included: the sum of `Score::held_ticks` is the sum of these.
+    pub held: u64,
 }
 
 /// Metres along `edge` in direction `forward` of a point `off` metres from
@@ -131,8 +140,11 @@ impl Train {
             leaving: None,
             route: None,
             from: None,
+            out: None,
             dwell_s: 0,
             dwell_until: None,
+            dep_tick: None,
+            held: 0,
         }
     }
 

@@ -174,7 +174,7 @@ fn delay_counts_waits_outside_and_at_red_and_never_the_dwell() {
     let (r, d) = arrival_and_departure(&w);
     let Exit::Berth { starter, .. } = r.exit else { unreachable!() };
     let p = portal_of_home(&w, r.entry);
-    w.offers.entry(p).or_default().push_back(Offer { len_m: 264.0, dwell_s: 120, since: 0, train: None });
+    w.offers.entry(p).or_default().push_back(Offer { len_m: 264.0, dwell_s: 120, since: 0, train: None, out: None, dep_tick: None });
     w.step_ticks(10);
     assert_eq!(w.score.held_ticks, 10, "offered and not accepted: one tick a tick");
     w.apply(Action::Accept(p)).unwrap();

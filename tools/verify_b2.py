@@ -176,8 +176,8 @@ with sync_playwright() as pw:
     check(not pg.is_visible("#banner") and not errs, f"seeded profile: no banner, no console errors {errs}")
     check(all(u.startswith("file://") for u in reqs), "seeded profile: no network request")
     mig = json.loads(pg.evaluate("localStorage.getItem('cabin.v1')"))
-    check(mig.get("v") == 3 and mig.get("progress") == {} and mig.get("bests") == {"light": {"handled": 3, "put_backs": 1}} and mig.get("v1_delay_totals") == {"light": 624.8},
-          f"v1 store migrates through v2 to v3 on load, is written back, and keeps the old delay total aside: {mig}")
+    check(mig.get("v") == 4 and mig.get("progress") == {} and mig.get("bests") == {} and mig.get("v2_bests") == {"light": {"handled": 3, "put_backs": 1}} and mig.get("v1_delay_totals") == {"light": 624.8},
+          f"v1 store migrates through v2 and v3 to v4 on load, is written back, keeps the old delay total aside, and archives its bests under v2_bests: {mig}")
     check(mig.get("settings") == {"theme": "light"}, f"the old theme setting is kept, unread: {mig.get('settings')}")
     ctx.close()
 
@@ -190,7 +190,7 @@ with sync_playwright() as pw:
         check(app(pg, "a.game_s()") > g0, f"store holding {why}: the page still runs")
         # Guard 3 (B8): the unreadable copy moves to cabin.v1.corrupt and the
         # page saves again. Until B8 the copy was left in place, unsaved.
-        check(pg.evaluate("localStorage.getItem('cabin.v1.corrupt')") == bad and json.loads(pg.evaluate("localStorage.getItem('cabin.v1')"))["v"] == 3,
+        check(pg.evaluate("localStorage.getItem('cabin.v1.corrupt')") == bad and json.loads(pg.evaluate("localStorage.getItem('cabin.v1')"))["v"] == 4,
               f"store holding {why}: the copy is kept under cabin.v1.corrupt, and a readable store is written back at once")
         check(not errs, f"store holding {why}: no console errors {errs}")
         ctx.close()

@@ -95,5 +95,42 @@ pub fn bake(text: &str) -> Result<String, String> {
         let len = num("length_m", len_key)? + if hauled { loco } else { 0.0 };
         out += &format!("train {number} {class} {len:.1} {stops} {name}\n");
     }
+    // The listed timetable, for the Timetable shift (PLAN-railroute.md B3):
+    // `book number arr dep pf from to side_in side_out days`, `-` where the
+    // record has none. After every `train` line, so each names a train.
+    for (i, t) in trains.iter().enumerate() {
+        let opt = |k: &str| t.get(k).and_then(|x| x.as_str());
+        let number = opt("number").unwrap_or("?");
+        let bad = |what: &str| format!("ndls.traffic.toml: train #{i} ({number}): {what}");
+        let time = |k: &str| match opt(k) {
+            None => Ok("-"),
+            Some(s) if s.len() == 5 && s.as_bytes()[2] == b':' && s[..2].parse::<u8>().is_ok_and(|h| h < 24) && s[3..].parse::<u8>().is_ok_and(|m| m < 60) => Ok(s),
+            Some(_) => Err(bad(&format!("{k} must be HH:MM"))),
+        };
+        let side = |k: &str| match opt(k) {
+            None => Ok("-"),
+            Some(s @ ("N" | "S")) => Ok(s),
+            Some(_) => Err(bad(&format!("{k} must be N or S"))),
+        };
+        let word = |k: &str| match opt(k) {
+            Some(s) if !s.is_empty() && !s.contains(char::is_whitespace) => Ok(s),
+            _ => Err(bad(&format!("{k} must be one word"))),
+        };
+        let (arr, dep, side_in, side_out) = (time("arr")?, time("dep")?, side("side_in")?, side("side_out")?);
+        let stops = opt("stops").unwrap_or("");
+        // Each half a train has must be listed, and only those halves.
+        let comes_in = stops != "starts";
+        let goes_out = stops != "terminates";
+        if (arr != "-") != comes_in || (dep != "-") != goes_out || (side_in != "-") != comes_in || (side_out != "-") != goes_out {
+            return Err(bad("arr and side_in go with a train that comes in, dep and side_out with one that goes out"));
+        }
+        let pf = opt("pf").map_or(Ok("-"), |p| if p.parse::<u8>().is_ok_and(|n| (1..=16).contains(&n)) { Ok(p) } else { Err(bad("pf must be 1 to 16")) })?;
+        let days = opt("run_days").ok_or_else(|| bad("no run_days"))?;
+        const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+        if days != "daily" && (days.is_empty() || !days.split(' ').all(|d| DAYS.contains(&d))) {
+            return Err(bad("run_days must be 'daily' or day names, Mon to Sun"));
+        }
+        out += &format!("book {number} {arr} {dep} {pf} {} {} {side_in} {side_out} {}\n", word("from")?, word("to")?, days.replace(' ', ","));
+    }
     Ok(out)
 }

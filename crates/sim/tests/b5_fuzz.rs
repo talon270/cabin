@@ -40,6 +40,7 @@ struct Counts {
     ticks: u64,
     refusals: BTreeMap<String, u64>,
     compared: u64,
+    checked: u64,
     most_trains: usize,
 }
 
@@ -99,7 +100,18 @@ fn fuzz(seed: u64, n: u64) -> Counts {
         };
         let Some(a) = action else { continue };
         let copy = (refused_n % 50 == 0).then(|| w.clone());
-        match w.apply(a) {
+        // `check` is the read-only half of `request`: it must give the
+        // verdict `apply` then gives, on every request the fuzz makes.
+        let predicted = match a {
+            Action::SetRoute { entry, exit } => Some(w.check_route(entry, exit)),
+            _ => None,
+        };
+        let applied = w.apply(a);
+        if let Some(p) = predicted {
+            assert_eq!(p, applied, "seed {seed}, action {i}: check disagrees with request for {a:?}");
+            c.checked += 1;
+        }
+        match applied {
             Ok(()) => match a {
                 Action::SetRoute { entry, exit } => {
                     c.set += 1;
@@ -134,8 +146,8 @@ fn fuzz_1_000_000_random_actions_on_3_seeds_with_no_invariant_failure() {
         let n = if k + 1 == SEEDS.len() { ACTIONS - per * k as u64 } else { per };
         let c = fuzz(seed, n);
         println!(
-            "seed {seed}: {n} actions; {} routes set, {} cancelled, {} trains offered, {} left; {} ticks checked; most trains at once {}; {} refusals compared unchanged",
-            c.set, c.cancelled, c.offered, c.left, c.ticks, c.most_trains, c.compared
+            "seed {seed}: {n} actions; {} routes set, {} cancelled, {} trains offered, {} left; {} ticks checked; most trains at once {}; {} refusals compared unchanged; {} requests where check agreed with request",
+            c.set, c.cancelled, c.offered, c.left, c.ticks, c.most_trains, c.compared, c.checked
         );
         println!("  refusals {:?}", c.refusals);
         assert!(c.set > 0 && c.left > 0, "seed {seed}: the fuzz moved no train through");

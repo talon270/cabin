@@ -123,7 +123,7 @@ def guard3(b) -> None:
             saved = json.loads(stored(pg, "cabin.v1") or "null")
         except ValueError:
             saved = None
-        check(saved and saved.get("v") == 3 and "light" in saved.get("bests", {}) and "not saved" not in st, f"store {name}: the next best is saved: {saved and saved.get('bests')}")
+        check(saved and saved.get("v") == 4 and "light" in saved.get("bests", {}) and "not saved" not in st, f"store {name}: the next best is saved: {saved and saved.get('bests')}")
         clean(pg, f"store {name}")
         ctx.close()
 
@@ -217,7 +217,7 @@ def bad_seed_and_real(b) -> None:
         shown = pg.locator("#layers tr").count()
         consts = pg.locator("#consts tr").count()
         n_src = sum(1 for l in (ROOT / "crates/sim/src/consts.rs").read_text().splitlines() if l.lstrip().startswith("pub const"))
-        check(shown == len(layers) == 14 and consts == n_src, f"{scheme}: 14 layers and all {n_src} constants listed ({shown}, {consts})")
+        check(shown == len(layers) == 15 and consts == n_src, f"{scheme}: 15 layers and all {n_src} constants listed ({shown}, {consts})")
         tags = pg.locator("#consts .tag").all_inner_texts()
         check(set(t.lower() for t in tags) == {"solid", "assumed"}, f"{scheme}: every constant is tagged solid or assumed ({sum(t.lower() == 'assumed' for t in tags)} assumed)")
         body = text(pg, "#real")

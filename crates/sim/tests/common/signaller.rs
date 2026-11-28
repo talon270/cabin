@@ -4,8 +4,8 @@
 //!   · a train at a Home: a route into a berth whose Starter has a
 //!     departure (a berth with none would strand the train: no train
 //!     reverses in this model)
-//!   · a train stopped at a Starter after its dwell: a route out by any
-//!     portal
+//!   · a train stopped at a Starter after its dwell: a route out by a
+//!     portal on its side out (any portal, for a train with no side)
 //!
 //! It counts what the plan asks B5 to print: decisions per game hour, each
 //! refusal by kind, and how often a refused route's path was blocked while
@@ -64,6 +64,7 @@ fn kind(r: &Refusal) -> &'static str {
         Refusal::TrainPastSignal { .. } => "TrainPastSignal",
         Refusal::ApproachLocked { .. } => "ApproachLocked",
         Refusal::NotOffered { .. } => "NotOffered",
+        Refusal::WrongLine { .. } => "WrongLine",
     }
 }
 
@@ -135,11 +136,25 @@ impl Signaller {
     /// 2 of 3 seeds: arrivals waited at all 12 Homes, and every departure
     /// needed a portal track that one of them stood on.
     pub fn admit(&mut self, w: &mut World, portal: usize, len_m: f64, dwell_s: u64) -> Option<TrainId> {
+        self.bring_in(w, dwell_s, |c| c.spawn(portal, len_m).ok())
+    }
+
+    /// `admit` for the train a shift offers at `portal`, taken in by
+    /// `Action::Accept`, so it keeps its number and its side out.
+    pub fn accept(&mut self, w: &mut World, portal: usize) -> Option<TrainId> {
+        let dwell_s = u64::from(w.offers.get(&portal)?.front()?.dwell_s);
+        self.bring_in(w, dwell_s, |c| {
+            c.apply(Action::Accept(portal)).ok()?;
+            c.trains.keys().max().copied()
+        })
+    }
+
+    fn bring_in(&mut self, w: &mut World, dwell_s: u64, enter: impl FnOnce(&mut World) -> Option<TrainId>) -> Option<TrainId> {
         if w.tick % (RETRY_S * TICK_HZ as u64) != 0 {
             return None;
         }
         let mut c = w.clone();
-        let id = c.spawn(portal, len_m).ok()?;
+        let id = enter(&mut c)?;
         let home = c.trains[&id].next_signal?;
         let ok = self.choices.get(&home)?.iter().any(|&r| {
             let route = &c.lock.routes()[r];
@@ -192,6 +207,11 @@ impl Signaller {
             let since = *self.waiting_since.entry((id, s)).or_insert(now);
             for &r in self.choices.get(&s).map(Vec::as_slice).unwrap_or(&[]) {
                 let route = w.lock.routes()[r].clone();
+                if let Exit::Portal(p) = route.exit
+                    && w.trains[&id].out.is_some_and(|o| w.side(p) != o)
+                {
+                    continue;
+                }
                 match w.apply(Action::SetRoute { entry: route.entry, exit: route.exit }) {
                     Ok(()) => {
                         self.decided(now);

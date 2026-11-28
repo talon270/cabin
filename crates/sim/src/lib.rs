@@ -7,12 +7,14 @@
 //!   · train: train bodies, motion, and the occupancy the interlocking reads
 //!   · traffic: the profile, modes and the schedule of one shift
 //!   · score: trains handled, delay held at red, put-backs
+//!   · berths: the log of each train's stay at a platform, read by the chart
 //!   · World: the yard, the interlocking and the trains, stepped by ticks
 //!   · NDLS: the New Delhi yard, baked into the build
 //!   · Rng: the seeded generator; one seed gives one run
 //!
 //! `World::new` offers no train: tests call `World::spawn`. `World::shift`
-//! offers the trains of one shift, generated from the seed and the mode;
+//! offers the trains of one shift, generated from the seed and the mode, or
+//! listed, in the Timetable mode;
 //! tick 0 is SHIFT_START_S on the game clock. An offered train waits outside its portal until the player
 //! accepts it (`Action::Accept`), which is Line Clear given to the station
 //! in rear; accepting only trains the yard can take is how the player keeps
@@ -30,7 +32,7 @@ pub mod yard;
 
 use std::collections::{BTreeMap, VecDeque};
 
-use consts::{BRAKE_MS2, FOULING_M, SHIFT_LEN_S, SHIFT_START_S, SPEED_NORMAL_KMH, SPEED_REVERSE_KMH, TICK_HZ};
+use consts::{BRAKE_MS2, FOULING_M, ON_TIME_S, SHIFT_LEN_S, SHIFT_START_S, SPEED_NORMAL_KMH, SPEED_REVERSE_KMH, TICK_HZ};
 use interlock::{Aspect, Interlocking, Refusal};
 use route::{Exit, Lie, PortalId, Res, RouteId, SignalId};
 use score::Score;
@@ -55,6 +57,28 @@ pub struct Offer {
     pub since: u64,
     /// Its row in the profile's pool; None for a test's train.
     pub train: Option<usize>,
+    /// The side it is booked out on (`Train::out`); None for a test's.
+    pub out: Option<char>,
+    /// Its listed departure as a tick (`Train::dep_tick`); None but in a
+    /// Timetable shift.
+    pub dep_tick: Option<u64>,
+}
+
+/// One stay of a train at a platform, logged where the sim knows it so the
+/// page's berthing chart and the tests read the same record. It starts the
+/// tick the train comes to rest at the platform's Starter and ends the tick
+/// it takes the departure route, which is when the platform's line frees:
+/// the interlocking will not clear a route into an occupied platform, so two
+/// stays on one platform never overlap. `to` is None while the train stands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Berthing {
+    pub train: TrainId,
+    pub platform: usize,
+    pub starter: SignalId,
+    pub from: u64,
+    pub to: Option<u64>,
+    /// The tick its dwell ends (`Train::dwell_until`).
+    pub dwell_until: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -73,6 +97,8 @@ pub struct World {
     /// Each accepted train's row in the pool.
     labels: BTreeMap<TrainId, usize>,
     pub score: Score,
+    /// Every stay at a platform so far, first begun first.
+    pub berths: Vec<Berthing>,
     next_train: TrainId,
 }
 
@@ -91,22 +117,35 @@ impl World {
             profile: None,
             labels: BTreeMap::new(),
             score: Score::default(),
+            berths: Vec::new(),
             next_train: 0,
         }
     }
 
-    /// One shift of `mode` from `seed`: the schedule's trains, each offered
-    /// when due at a portal on its side, drawn from a third stream so the
-    /// portal draw does not shift the schedule's.
+    /// One shift of `mode` from `seed`: the schedule's trains, or in the
+    /// Timetable mode the listed ones, each offered when due at a portal on
+    /// its side, drawn from a third stream so the portal draw does not
+    /// shift the schedule's. Any portal on a side will do (P-218).
     pub fn shift(yard: Yard, profile: Profile, mode: Mode, seed: u64) -> World {
         let mut w = World::new(yard);
         let (north, south): (Vec<PortalId>, Vec<PortalId>) = (0..w.yard.portals.len()).partition(|&p| w.yard.portals[p].name.starts_with('N'));
         let mut rng = Rng::new(seed ^ 0x9D07_7A15_C4B1_0B5E);
-        for d in traffic::schedule(&profile, mode, seed, SHIFT_START_S, SHIFT_LEN_S) {
+        let due = if mode == Mode::Timetable {
+            traffic::timetable(&profile, SHIFT_START_S, SHIFT_LEN_S)
+        } else {
+            traffic::schedule(&profile, mode, seed, SHIFT_START_S, SHIFT_LEN_S)
+        };
+        let tick_of = |s: u32| u64::from(s.saturating_sub(SHIFT_START_S) * TICK_HZ);
+        for d in due {
             let side = if d.north && !north.is_empty() || south.is_empty() { &north } else { &south };
             let p = side[rng.below(side.len())];
-            let tick = u64::from((d.at_s - SHIFT_START_S) * TICK_HZ);
-            w.pending.push_back((tick, p, Offer { len_m: profile.pool[d.train].len_m, dwell_s: d.dwell_s, since: tick, train: Some(d.train) }));
+            let tick = tick_of(d.at_s);
+            // The far side, with no draw: at NDLS every Starter route leads
+            // away from the side its train came in by, and no train
+            // reverses. So the yard rule (research/traffic-pool.md P-216)
+            // is not applied; it would strand a terminating train from N.
+            let out = if w.side(p) == 'N' { 'S' } else { 'N' };
+            w.pending.push_back((tick, p, Offer { len_m: profile.pool[d.train].len_m, dwell_s: d.dwell_s, since: tick, train: Some(d.train), out: Some(out), dep_tick: d.dep_s.map(tick_of) }));
         }
         w.mode = Some(mode);
         w.profile = Some(profile);
@@ -120,7 +159,7 @@ impl World {
     pub fn level(l: &level::Level) -> Result<World, String> {
         let yard = Yard::parse(l.yard).map_err(|e| format!("data/{}.yard: {}", l.code, e.0))?;
         let mut w = World::new(yard);
-        let pool = l.trains.iter().map(|t| traffic::PoolTrain { number: t.number.into(), class: 0, len_m: t.len_m, through: true, name: t.name.into() }).collect();
+        let pool = l.trains.iter().map(|t| traffic::PoolTrain { number: t.number.into(), class: 0, len_m: t.len_m, through: true, name: t.name.into(), book: None }).collect();
         let profile = Profile {
             written: "authored".into(),
             hourly: [0; 24],
@@ -135,7 +174,7 @@ impl World {
             let p = w.yard.portals.iter().position(|p| p.name == t.portal)
                 .ok_or_else(|| format!("level {}: train {} is due at portal {}, which {} does not have", l.code, t.number, t.portal, l.station))?;
             let tick = u64::from(t.at_s * TICK_HZ);
-            due.push((tick, p, Offer { len_m: t.len_m, dwell_s: t.dwell_s, since: tick, train: Some(k) }));
+            due.push((tick, p, Offer { len_m: t.len_m, dwell_s: t.dwell_s, since: tick, train: Some(k), out: Some(t.out), dep_tick: None }));
         }
         due.sort_by_key(|d| d.0);
         w.pending = due.into();
@@ -148,6 +187,12 @@ impl World {
     /// A level whose every scripted train has left by a portal.
     pub fn level_done(&self) -> bool {
         self.mode == Some(Mode::Level) && self.profile.as_ref().is_some_and(|p| self.score.handled as usize == p.pool.len())
+    }
+
+    /// The next `n` trains not yet offered, first due first: (tick, portal,
+    /// offer). Read-only; `offer_due` moves each into `offers` when due.
+    pub fn upcoming(&self, n: usize) -> Vec<(u64, PortalId, Offer)> {
+        self.pending.iter().take(n).copied().collect()
     }
 
     fn offer_due(&mut self) {
@@ -175,7 +220,10 @@ impl World {
     pub fn apply(&mut self, a: Action) -> Result<(), Refusal> {
         let occ = self.occupancy();
         match a {
-            Action::SetRoute { entry, exit } => self.lock.request(&self.yard, &occ, entry, exit).map(|_| ()),
+            Action::SetRoute { entry, exit } => {
+                self.wrong_line(entry, exit)?;
+                self.lock.request(&self.yard, &occ, entry, exit).map(|_| ())
+            }
             Action::CancelRoute(r) => {
                 self.lock.cancel(&self.yard, &occ, r)?;
                 let entry = self.lock.routes()[r].entry;
@@ -198,6 +246,10 @@ impl World {
                         t.leaving = None;
                         t.route = None;
                         t.vmax = kmh(SPEED_NORMAL_KMH);
+                        // Back at its platform's Starter: a stay begins again.
+                        if let (Some(platform), Some(dwell_until)) = (s.platform, t.dwell_until) {
+                            self.berths.push(Berthing { train: t.id, platform, starter: entry, from: self.tick, to: None, dwell_until });
+                        }
                         self.lock.untake(r);
                     }
                 }
@@ -206,7 +258,14 @@ impl World {
             Action::Accept(p) => {
                 let Some(&o) = self.offers.get(&p).and_then(|q| q.front()) else { return Err(Refusal::NotOffered { portal: p }) };
                 let id = self.spawn(p, o.len_m)?;
-                self.trains.get_mut(&id).unwrap().dwell_s = o.dwell_s;
+                let waited = if self.scoring() { (self.tick + 1).saturating_sub(o.since) } else { 0 };
+                let t = self.trains.get_mut(&id).unwrap();
+                t.dwell_s = o.dwell_s;
+                t.out = o.out;
+                t.dep_tick = o.dep_tick;
+                // Its wait outside so far, as step counted it: one tick for
+                // the tick it was offered on, and one for each after.
+                t.held = waited;
                 if let Some(k) = o.train {
                     self.labels.insert(id, k);
                 }
@@ -313,8 +372,19 @@ impl World {
         self.lock.release_behind(&self.yard, &occ);
         if self.scoring() {
             let outside = self.offers.values().map(|q| q.len() as u64).sum::<u64>();
-            let held = self.trains.values().filter(|t| self.held(t)).count() as u64;
-            self.score.held_ticks += outside + held;
+            let held: Vec<TrainId> = self.trains.values().filter(|t| self.held(t)).map(|t| t.id).collect();
+            self.score.held_ticks += outside + held.len() as u64;
+            // A train is late the tick its own held time passes ON_TIME_S,
+            // once: here when it is outside, below when it stands at a red.
+            let limit = u64::from(ON_TIME_S * TICK_HZ);
+            self.score.late += self.offers.values().flatten().filter(|o| self.tick.checked_sub(o.since) == Some(limit)).count() as u32;
+            for id in held {
+                let t = self.trains.get_mut(&id).unwrap();
+                t.held += 1;
+                if t.held == limit + 1 {
+                    self.score.late += 1;
+                }
+            }
             if self.tick >= u64::from(SHIFT_LEN_S * TICK_HZ) {
                 self.score.over = Some(self.tick);
             }
@@ -323,7 +393,7 @@ impl World {
 
     /// Stopped at a red signal with somewhere to go: at its Home, or at
     /// its Starter after the dwell. Dwell is not delay.
-    fn held(&self, t: &Train) -> bool {
+    pub fn held(&self, t: &Train) -> bool {
         let Some(s) = t.next_signal else { return false };
         t.v == 0.0
             && t.route.is_none()
@@ -333,13 +403,18 @@ impl World {
             }
     }
 
-    /// A train at rest at a Starter begins its dwell, once.
+    /// A train at rest at a Starter begins its dwell, once. It ends after
+    /// `dwell_s`, and not before the listed departure if the train has one.
     fn start_dwell(&mut self, id: TrainId) {
         let y = &self.yard;
         let t = self.trains.get_mut(&id).unwrap();
         let Some(s) = t.next_signal else { return };
         if t.dwell_until.is_none() && y.signals[s].kind == SignalKind::Starter && t.v == 0.0 && t.to_signal(y, s).is_some_and(|d| d < 1.0) {
-            t.dwell_until = Some(self.tick + u64::from(t.dwell_s * TICK_HZ));
+            let until = (self.tick + u64::from(t.dwell_s * TICK_HZ)).max(t.dep_tick.unwrap_or(0));
+            t.dwell_until = Some(until);
+            if let Some(platform) = y.signals[s].platform {
+                self.berths.push(Berthing { train: id, platform, starter: s, from: self.tick, to: None, dwell_until: until });
+            }
         }
     }
 
@@ -358,6 +433,9 @@ impl World {
         }
         let Some(r) = self.lock.takeable(s) else { return };
         self.lock.take(r, id);
+        if let Some(b) = self.berths.iter_mut().rev().find(|b| b.train == id && b.to.is_none()) {
+            b.to = Some(self.tick);
+        }
         let y = &self.yard;
         let route = &self.lock.routes()[r];
         let t = self.trains.get_mut(&id).unwrap();
@@ -416,6 +494,18 @@ impl World {
         }
     }
 
+    /// The listed record of pool row `k`, in a Timetable shift only: a
+    /// generated shift draws its times from the seed, so the listed ones
+    /// would be false there.
+    pub fn booking(&self, k: usize) -> Option<&traffic::Booking> {
+        self.profile.as_ref().filter(|_| self.mode == Some(Mode::Timetable)).and_then(|p| p.pool[k].book.as_ref())
+    }
+
+    /// The pool row of an accepted train.
+    pub fn label(&self, t: TrainId) -> Option<usize> {
+        self.labels.get(&t).copied()
+    }
+
     /// A train's full name from the pool, or "".
     pub fn train_title(&self, t: TrainId) -> String {
         match (self.labels.get(&t), &self.profile) {
@@ -457,8 +547,13 @@ impl World {
             Action::CancelRoute(id) => format!("Cancel {}", self.route_name(id)),
             Action::Accept(p) => format!("Accept at {}", self.yard.portals[p].name),
         };
+        format!("{what}: refused, {}.", self.why(a, r))
+    }
+
+    /// Why `a` is refused, as a clause with no full stop.
+    pub fn why(&self, a: Action, r: Refusal) -> String {
         let mmss = |s: u32| format!("{}:{:02}", s / 60, s % 60);
-        let why = match r {
+        match r {
             Refusal::NoSuchRoute => match a {
                 Action::CancelRoute(_) => "that route is not set".to_string(),
                 _ => "no such route".to_string(),
@@ -470,9 +565,62 @@ impl World {
             Refusal::TrainPastSignal { train } => format!("{} is already past the signal", self.train_name(train)),
             Refusal::ApproachLocked { release_in_s } => format!("approach locked, released in {}", mmss(release_in_s)),
             Refusal::NotOffered { portal } => format!("no train is offered at {}", self.yard.portals[portal].name),
-        };
-        format!("{what}: refused, {why}.")
+            Refusal::WrongLine { train, out, portal } => {
+                format!("{} is booked {}; {} is {} line", self.train_name(train), side_name(out), self.yard.portals[portal].name, article(side_name(self.side(portal))))
+            }
+        }
     }
+
+    /// Whether `SetRoute` would be refused now, with no write. The page
+    /// asks this to grey refused exits before the click.
+    pub fn check_route(&self, entry: SignalId, exit: Exit) -> Result<(), Refusal> {
+        self.wrong_line(entry, exit)?;
+        self.lock.check(&self.yard, &self.occupancy(), entry, exit).map(|_| ())
+    }
+
+    /// A portal's side: the first letter of its name (N, S, E or W).
+    pub fn side(&self, p: PortalId) -> char {
+        self.yard.portals[p].name.chars().next().unwrap_or('?')
+    }
+
+    /// A route out on another side than its train's is refused here,
+    /// before the interlocking is asked, which stays blind to sides. The
+    /// train is the one standing at or running to `entry`. A route into a
+    /// berth is checked against the route already set out of that berth,
+    /// so setting the departure first cannot get round the test. A train
+    /// with no side, a test's, may leave by any portal.
+    fn wrong_line(&self, entry: SignalId, exit: Exit) -> Result<(), Refusal> {
+        let portal = match exit {
+            Exit::Portal(p) => Some(p),
+            Exit::Berth { starter, .. } => self.lock.takeable(starter).and_then(|r| match self.lock.routes()[r].exit {
+                Exit::Portal(p) => Some(p),
+                Exit::Berth { .. } => None,
+            }),
+        };
+        let Some(portal) = portal else { return Ok(()) };
+        match self.trains.iter().find(|(_, t)| t.next_signal == Some(entry)) {
+            Some((&train, t)) => match t.out {
+                Some(out) if self.side(portal) != out => Err(Refusal::WrongLine { train, out, portal }),
+                _ => Ok(()),
+            },
+            None => Ok(()),
+        }
+    }
+}
+
+/// A side letter as a word: N is "north".
+pub fn side_name(side: char) -> &'static str {
+    match side {
+        'N' => "north",
+        'S' => "south",
+        'E' => "east",
+        'W' => "west",
+        _ => "another",
+    }
+}
+
+fn article(word: &str) -> String {
+    if word.starts_with(['a', 'e', 'i', 'o', 'u']) { format!("an {word}") } else { format!("a {word}") }
 }
 
 /// SplitMix64, copied from `twr/crates/sim/src/lib.rs`. Small, fast, and

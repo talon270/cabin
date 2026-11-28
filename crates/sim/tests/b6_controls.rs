@@ -24,7 +24,7 @@ fn arrival_and_departure(w: &World) -> (Route, Route) {
 }
 
 fn offer(w: &mut World, p: usize, dwell_s: u32) {
-    w.offers.entry(p).or_default().push_back(Offer { len_m: 187.0, dwell_s, since: w.tick, train: None });
+    w.offers.entry(p).or_default().push_back(Offer { len_m: 187.0, dwell_s, since: w.tick, train: None, out: None, dep_tick: None });
 }
 
 #[test]

@@ -74,7 +74,7 @@ def set_three_routes(pg) -> list[tuple[str, str, int]]:
         if app(pg, "a.selected()") != name:
             continue
         for k, row in enumerate(app(pg, "a.exits()")):
-            rid, exit_name, _ = row.split("\t")
+            rid, exit_name, *_ = row.split("\t")
             before = len(app(pg, "a.live_routes()"))
             pg.locator("#exits button").nth(k).click()
             frames(pg)
@@ -165,7 +165,7 @@ def run_train_in(pg, tag: str) -> None:
     check(offer is not None, f"{tag}: a train is offered")
     if offer is None:
         return
-    pg.locator(f'.bay .row[data-key="{offer[1]}"] button').click()
+    pg.locator(f'.bay .row[data-key="{offer[1]}"] button:not(.show)').click()
     frames(pg)
     tid = next(r[1] for r in rack() if r[1].startswith("t"))
     row = None
@@ -175,7 +175,7 @@ def run_train_in(pg, tag: str) -> None:
             break
         app(pg, "a.skip(10)")
         frames(pg)
-    pg.locator(f'.bay .row[data-key="{tid}"] button').click()
+    pg.locator(f'.bay .row[data-key="{tid}"] button:not(.show)').click()
     frames(pg)
     exits = [r.split("\t") for r in app(pg, "a.exits()")]
     k = next((i for i, r in enumerate(exits) if r[1].startswith("P")), None)

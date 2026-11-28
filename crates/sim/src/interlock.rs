@@ -51,6 +51,10 @@ pub enum Refusal {
     ApproachLocked { release_in_s: u32 },
     /// Accept at a portal with no train offered there.
     NotOffered { portal: PortalId },
+    /// A route out by a portal on another side than the train's side out.
+    /// Regulation, not safety: `World::apply` makes this test, and nothing
+    /// in this module reads a train's side.
+    WrongLine { train: TrainId, out: char, portal: PortalId },
 }
 
 /// A route's track in running order, path then overlap, and the node and
@@ -151,7 +155,11 @@ impl Interlocking {
         })
     }
 
-    pub fn request(&mut self, yard: &Yard, occ: &Occupancy, entry: SignalId, exit: Exit) -> Result<RouteId, Refusal> {
+    /// Every test `request` makes, with no write: the route that would be
+    /// set, or the first reason it would not. `request` calls this, so one
+    /// function decides whether a signal clears; the page asks it to grey
+    /// refused exits before the click.
+    pub fn check(&self, yard: &Yard, occ: &Occupancy, entry: SignalId, exit: Exit) -> Result<RouteId, Refusal> {
         let id = self.routes.iter().position(|r| r.entry == entry && r.exit == exit).ok_or(Refusal::NoSuchRoute)?;
         let (r, run) = (&self.routes[id], &self.runs[id]);
 
@@ -196,8 +204,12 @@ impl Interlocking {
             }
             self.line_clear(p)?;
         }
+        Ok(id)
+    }
 
-        self.locks.insert(id, Lock { held: r.holds.clone(), train: None, entered: false, cancel_at: None });
+    pub fn request(&mut self, yard: &Yard, occ: &Occupancy, entry: SignalId, exit: Exit) -> Result<RouteId, Refusal> {
+        let id = self.check(yard, occ, entry, exit)?;
+        self.locks.insert(id, Lock { held: self.routes[id].holds.clone(), train: None, entered: false, cancel_at: None });
         Ok(id)
     }
 
