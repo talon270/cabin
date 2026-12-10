@@ -1,0 +1,17 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "flat-type-hierarchy",
+        "value": "*",
+        "files": [
+          "web/shell.html"
+        ],
+        "createdAt": "2026-11-18T08:00:07.564Z",
+        "reason": "PLAN-cabin.md Design, approved at Gate 1: Nothing OS Classic, a flat mono 11-14 px scale is the chosen look; finding predates B8"
+      }
+    ]
+  }
+}

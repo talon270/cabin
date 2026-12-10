@@ -1,0 +1,1087 @@
+<!DOCTYPE html>
+<!--
+  CABIN · PAGE SHELL
+  · layout: header bar, yard panel (two thirds) over a status line, rack
+    of three bays
+  · input: drag pans, wheel zooms, a click picks a signal; what a click
+    means is decided in the wasm App
+  · status line: the last result or refusal, and the chosen entry's exits
+    as buttons
+  · rack: due, at platform, ready to depart, rebuilt from App.rack()
+  · command menu: Ctrl/Cmd K, a native <dialog> with fuzzy match (UI card
+    No. 03, logic copied from design-catalogue/ui-tips.html)
+  · what is real: a dialog listing each layer's source, tag and date, and
+    every sim constant with its tag, read from the build
+  · keys: Space pause, Esc clear, Delete cancel the chosen route
+  · ladder: `?station=huk|nur|dee` plays a level of invented trains; a bare
+    URL opens the first level not yet done; a guide line names the next
+    control and rings or outlines it; NDLS is the last rung
+  · shift: `?mode=&seed=` picks and replays one at NDLS; the header shows the three
+    numbers and each mode's bests; at the end the page pauses and saves
+    any best, merged per field with what another tab saved
+  · look: a control-room wall (PLAN-look.md), dark only: lit track, an LED
+    clock and a dot-matrix board drawn here, no font; the controls keep
+    Nothing OS Classic with twr's measured dark contrast values
+  · storage: one key, `cabin.v1`, integer schema version, migration hook;
+    an unreadable copy is kept under `cabin.v1.corrupt` (Guard 3)
+  · boot: decode the inlined wasm, start the frame loop
+  · failure: any boot or runtime error shows as an inline banner, never a modal
+  Public namespace: window.CABIN
+  build.sh replaces the BUNDLE marker below with the wasm-bindgen glue and the
+  base64 wasm, so the finished page opens from file:// with no fetch.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cabin</title>
+<style>
+  /* Nothing OS Classic for the controls, dark only (PLAN-look.md, you chose
+     2026-11-19). Its red is dropped (plan A7): red, yellow and green appear
+     only in the panel palette block below.
+     Values are twr's, measured against #000 on 2026-11-11: --hair
+     3.91:1, --line 3.07:1, --dim 9.28:1; the designs.md #2a2a2c line is
+     1.47:1 and vanishes on black. Fonts are named: on this machine the
+     generic sans-serif resolves to JetBrains Mono. */
+  :root { --sans: "Liberation Sans", Arial, "Helvetica Neue", Helvetica, sans-serif;
+          --mono: ui-monospace, "JetBrains Mono", "DejaVu Sans Mono", monospace;
+          --fg: #fff; --bg: #000; --dim: #acacb0; --line: #5a5a60; --hair: #6a6a70; --panel: #0b0b0c;
+          --elev: #57575b; --elev-dim: #d0d0d4; --scrim: rgb(0 0 0 / .6); color-scheme: dark; }
+  /* Panel palette: the only colours the canvas, the clock and the board
+     draw, and the only place red, yellow and green are named (verify_b8's
+     colour rule checks this). An Indian Railways VDU (PLAN-redesign.md A4,
+     you chose 2026-11-19): clear track unlit, drawn dim grey so the layout
+     still reads (PN-01; --trk 3.91:1 on black); a set and locked route
+     white (PN-02, PN-08); occupied track red over any route (PN-03); train
+     describers white boxes (unsourced for IR, UK-05 for Controlguide). The
+     LED clock and dot-matrix board stay from PLAN-look.md. */
+  :root { --trk: #6a6a70; --route: #ffffff; --occ: #e5484d; --desc: #ffffff;
+          --asp-r: #e5484d; --asp-y: #f5d90a; --asp-g: #30a46c;
+          --led-g: #39ff6a; --led-a: #ffb000; --led-r: #ff3b30; }
+  /* --elev: the command menu's surface, twr's measured values. On a black
+     page a black scrim changes nothing, so dark lifts the surface instead
+     (ui rules, figure-ground): #57575b is 2.9:1 against black, white text
+     on it 7.2:1, its dim text #d0d0d4 4.7:1. */
+
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
+  body { font: 13px/1.4 var(--sans); display: flex; flex-direction: column; overflow: hidden; }
+
+  .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 24px; padding: 8px 16px;
+         border-bottom: 1px solid var(--hair); }
+  .bar > span { white-space: nowrap; }
+  .bar .grow { flex: 1; }
+  .label { font: 11px var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--dim); }
+  .brand { font: 700 13px var(--mono); letter-spacing: .12em; text-transform: uppercase; }
+  /* Tabular numbers (UI card No. 14), with reserved width so the bar never
+     changes height as the clock ticks. */
+  .val { display: inline-block; font-variant-numeric: tabular-nums lining-nums; text-align: right; }
+  /* The readout as text, for screen readers and the verify scripts; the
+     clock and board below draw the same values. */
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .led { display: flex; align-items: center; padding: 4px 10px; background: var(--bg); border: 1px solid var(--hair); }
+  .led svg { display: block; height: 36px; }
+  .led .seg { fill: var(--led-g); opacity: .08; }
+  .led .seg.on { opacity: 1; }
+  #board { display: block; padding: 4px 8px; background: var(--bg); border: 1px solid var(--hair); }
+  .best { color: var(--dim); }
+  /* Nothing OS feedback: an inline [SAVED], no toast. */
+  .saved { font: 11px var(--mono); letter-spacing: .08em; color: var(--dim); visibility: hidden; }
+  .saved.on { visibility: visible; }
+
+  /* Controls have depth (memory.md, 2026-11-15: 3 px border, hard 5 px
+     shadow, 5 px press travel, ink shadow on dark too). Press inverts fill
+     and text; the look's "click, not swoosh" sets 100 ms linear. */
+  :root { --bw: 3px; --sh: 5px 5px 0 var(--fg); --sh-0: 0 0 0 var(--fg); }
+  button { font: 11px var(--mono); letter-spacing: .08em; text-transform: uppercase;
+           height: 44px; padding: 0 12px; border: var(--bw) solid var(--fg); border-radius: 6px;
+           background: var(--bg); color: var(--fg); cursor: pointer; box-shadow: var(--sh);
+           transition: background-color 100ms linear, color 100ms linear, transform 100ms linear, box-shadow 100ms linear; }
+  button:active { background: var(--fg); color: var(--bg); transform: translate(5px, 5px); box-shadow: var(--sh-0); }
+  .speeds { display: inline-flex; gap: 8px; }
+  .speeds button { padding: 0 10px; }
+  .speeds button[aria-pressed="true"] { outline: 3px solid var(--fg); outline-offset: 2px; }
+  @media (prefers-reduced-motion: reduce) { button { transition: none; } button:active { transform: none; } }
+
+  /* Persistent until the cause is gone. Ink, not red: red is an aspect. */
+  .banner { display: none; padding: 8px 16px; border-bottom: 3px solid var(--fg); background: var(--panel); }
+  .banner.on { display: block; }
+
+  /* The panel two thirds, the rack one third (plan § Design). minmax(0, …)
+     so a long rack row never widens its column, and the canvas row never
+     grows to its own pixel height and loops the ResizeObserver (twr). */
+  main { flex: 1; display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); min-height: 0; }
+  .col { display: flex; flex-direction: column; min-width: 0; min-height: 0; position: relative; }
+  #map { flex: 1; width: 100%; display: block; min-width: 0; min-height: 0; touch-action: none; cursor: crosshair; }
+  #map.dragging { cursor: grabbing; }
+  #map.over { cursor: pointer; }
+  .attr { position: absolute; left: 12px; top: 8px; font-size: 12px; color: var(--dim); pointer-events: none; }
+  /* The status line: one result or refusal, then the chosen entry's exits.
+     A refusal is ink with a glyph, not red: red is an aspect (plan A7).
+     Its height is reserved, so the panel never jumps as it fills. */
+  .status { min-height: 68px; border-top: 1px solid var(--hair); padding: 8px 12px; display: flex; flex-wrap: wrap;
+            align-items: center; gap: 8px 12px; background: var(--panel); }
+  #msg { flex: 1 1 320px; font-variant-numeric: tabular-nums lining-nums; }
+  #msg.refused::before { content: "\00d7  REFUSED  "; font: 700 11px var(--mono); letter-spacing: .08em; }
+  #exits { display: flex; flex-wrap: wrap; gap: 8px; }
+  #exits button.set { background: var(--fg); color: var(--bg); }
+  /* A refused exit is greyed, not disabled: the click still runs and the
+     status line gives the same reason the button already prints. */
+  #exits button.refused { color: var(--dim); border-style: dashed; box-shadow: none; height: auto; min-height: 44px; padding: 4px 12px; }
+  #exits button.refused::after { content: attr(data-why); display: block; font: 11px var(--mono); max-width: 26ch; white-space: normal; text-align: left; }
+  .hint { font: 11px var(--mono); color: var(--dim); }
+  /* The guide: one instruction at a time, on the ladder's levels. The
+     control it names is outlined, a signal is ringed on the panel. */
+  .guide { border-top: 1px solid var(--hair); padding: 8px 12px; background: var(--panel); font-size: 14px;
+           display: flex; align-items: center; gap: 8px; }
+  .guide[hidden] { display: none; }
+  #guidetext { flex: 1; }
+  .guide b { font: 700 11px var(--mono); letter-spacing: .08em; text-transform: uppercase; margin-right: 8px; }
+  .next { outline: 3px dashed var(--fg); outline-offset: 4px; }
+  .rack { border-left: 1px solid var(--hair); background: var(--panel); overflow-y: auto; padding: 12px;
+          display: flex; flex-direction: column; gap: 12px; }
+  .bay { border: 1px solid var(--hair); border-radius: 8px; background: var(--bg); }
+  .bay h2 { margin: 0; padding: 10px 12px; display: flex; justify-content: space-between; }
+  .bay .row, .bay .none { border-top: 1px solid var(--hair); padding: 10px 12px; }
+  .bay .none { color: var(--dim); }
+  .bay .num { font: 700 14px var(--mono); }
+  .bay .sub { color: var(--dim); font-size: 12px; font-variant-numeric: tabular-nums lining-nums; }
+  .bay .row { display: flex; align-items: center; gap: 12px; }
+  .bay .row > div { flex: 1; min-width: 0; }
+  .bay .row .show { padding: 0 8px; }
+  /* The next three trains not yet offered: dim text, as a row's sub line. */
+  .nextdue { margin: 0; color: var(--dim); font-size: 12px; font-variant-numeric: tabular-nums lining-nums; }
+
+  /* Command menu (UI card No. 03) on the scrim. */
+  dialog.cmd { width: min(640px, 90vw); padding: 0; border: var(--bw) solid var(--fg); border-radius: 8px;
+               box-shadow: var(--sh); background: var(--elev); color: var(--fg); }
+  dialog.cmd::backdrop { background: var(--scrim); }
+  dialog.cmd input { width: 100%; height: 48px; border: 0; border-bottom: 1px solid var(--hair); padding: 0 14px;
+                     font: 14px var(--mono); background: transparent; color: var(--fg); outline: none; }
+  dialog.cmd .list { max-height: 50vh; overflow-y: auto; padding: 6px; }
+  dialog.cmd .list button { display: flex; justify-content: space-between; width: 100%; height: 40px; margin: 2px 0;
+                            box-shadow: none; border: 1px solid transparent; background: transparent; text-transform: none;
+                            letter-spacing: 0; font: 13px var(--mono); }
+  dialog.cmd .list button:focus, dialog.cmd .list button:hover { border-color: var(--fg); outline: none; }
+  dialog.cmd kbd { font: 11px var(--mono); color: var(--elev-dim); }
+  dialog.cmd .count { padding: 6px 14px 10px; color: var(--elev-dim); font: 11px var(--mono); }
+
+  /* What is real: the same surface as the command menu, wider, on the
+     same scrim. A tag is ink in a box, never a colour: red, yellow and
+     green are aspects (A7). */
+  dialog.real { width: min(1100px, 92vw); max-height: 86vh; }
+  dialog.real .head { display: flex; align-items: center; justify-content: space-between; gap: 12px;
+                      padding: 10px 14px; border-bottom: 1px solid var(--hair); }
+  dialog.real .body { max-height: calc(86vh - 72px); overflow-y: auto; padding: 4px 14px 14px; }
+  dialog.real h3 { margin: 14px 0 6px; }
+  dialog.real table { width: 100%; border-collapse: collapse; }
+  dialog.real td { padding: 6px 8px 6px 0; vertical-align: top; border-top: 1px solid var(--hair); }
+  dialog.real td:first-child { white-space: nowrap; font: 12px var(--mono); }
+  dialog.real td.v { font: 12px var(--mono); font-variant-numeric: tabular-nums lining-nums; text-align: right; white-space: nowrap; }
+  dialog.real .tag { font: 10px var(--mono); letter-spacing: .08em; text-transform: uppercase; white-space: nowrap;
+                     border: 1px solid currentColor; border-radius: 4px; padding: 1px 5px; }
+  dialog.real .tag.assumed { border-width: 2px; font-weight: 700; }
+  dialog.real p, dialog.real .label { margin: 8px 0; color: var(--elev-dim); }
+</style>
+</head>
+<body>
+  <header class="bar">
+    <span class="brand" id="brand">Cabin</span>
+    <span class="led" aria-hidden="true"><svg id="ledclock" viewBox="0 0 164 36"></svg></span>
+    <canvas id="board" aria-hidden="true"></canvas>
+    <span class="sr" id="readout">
+      <span><span class="label">Station</span> NDLS</span>
+      <span><span class="label">Clock</span> <span class="val" id="clock">00:00:00</span></span>
+      <span><span class="label">Speed</span> <span class="val" id="speed">x4</span></span>
+      <span><span class="label">Seed</span> <span class="val" id="seed">-</span></span>
+      <span><span class="label">Mode</span> <span id="mode">-</span> <span class="best" id="window"></span></span>
+      <span id="scores"><span class="label">Handled</span> <span class="val" id="handled">0</span> <span class="best" id="b-handled"></span>
+        &nbsp; <span class="label">Delay min/train</span> <span class="val" id="delay">0.0</span> <span class="best" id="b-delay"></span>
+        &nbsp; <span class="label">Put back</span> <span class="val" id="putbacks">0</span> <span class="best" id="b-putbacks"></span></span>
+    </span>
+    <span class="grow"></span>
+    <span class="saved" id="saved">[Saved]</span>
+    <span class="speeds" role="group" aria-label="Game speed">
+      <button type="button" data-speed="1">1x</button><button type="button" data-speed="2">2x</button><button type="button" data-speed="4">4x</button>
+    </span>
+    <button id="pause" type="button">Pause</button>
+    <button id="cmdopen" type="button">Commands <span class="hint">Ctrl K</span></button>
+    <button id="realopen" type="button">What is real</button>
+  </header>
+  <div class="banner" id="banner" role="alert"></div>
+  <main>
+    <div class="col">
+      <canvas id="map" aria-label="Track panel of New Delhi station: click a signal, then an exit; drag to pan, wheel to zoom"></canvas>
+      <div class="attr" id="attr"></div>
+      <div class="guide" id="guide" hidden><b>Next</b> <span id="guidetext"></span> <button type="button" id="guidehide" title="Ctrl K brings it back">Hide</button></div>
+      <div class="status" role="status" aria-live="polite">
+        <span id="msg">Click a signal to choose the entry of a route, or press Ctrl K.</span>
+        <span id="exits"></span>
+      </div>
+    </div>
+    <aside class="rack" aria-label="Trains">
+      <section class="bay" data-bay="due">
+        <h2><span class="label">Due</span><span class="label val">0</span></h2>
+        <div class="rows"></div>
+      </section>
+      <section class="bay" data-bay="platform">
+        <h2><span class="label">At platform</span><span class="label val">0</span></h2>
+        <div class="rows"></div>
+      </section>
+      <section class="bay" data-bay="depart">
+        <h2><span class="label">Ready to depart</span><span class="label val">0</span></h2>
+        <div class="rows"></div>
+      </section>
+      <p class="nextdue" id="nextdue"></p>
+    </aside>
+  </main>
+  <dialog class="cmd" id="cmd" aria-label="Commands">
+    <input id="cmdq" type="text" autocomplete="off" spellcheck="false" placeholder="Type a command, or two signal names: hn3 p5" aria-label="Command">
+    <div class="list" id="cmdlist"></div>
+    <div class="count" id="cmdcount"></div>
+  </dialog>
+  <dialog class="cmd real" id="real" aria-labelledby="realtitle">
+    <div class="head"><span class="label" id="realtitle">What is real</span><button id="realclose" type="button">Close <span class="hint">Esc</span></button></div>
+    <div class="body">
+      <p>Each layer of the game, where it comes from, and how far to trust it. <b>Primary</b>: a rule read from its source. <b>Secondary</b>: a published figure not from its owner. <b>Authored</b>: placed by rule here. <b>Assumed</b>: a guess, to be checked.</p>
+      <table id="layers"></table>
+      <h3 class="label">Every constant of the simulation</h3>
+      <p>Read from the source the game was built from, so this list cannot differ from the build.</p>
+      <table id="consts"></table>
+      <p>Track data © OpenStreetMap contributors, available under the Open Database License (ODbL), openstreetmap.org/copyright. A game, not for real-world use.</p>
+    </div>
+  </dialog>
+
+<script>
+"use strict";
+window.CABIN = (() => {
+  // ---- Storage -----------------------------------------------------------
+  // Chrome gives every file:// page one shared localStorage origin, so the
+  // namespaced key keeps cabin from colliding with other local tools.
+  const STORE_KEY = "cabin.v1";
+  const CORRUPT_KEY = STORE_KEY + ".corrupt";
+  const SCHEMA_VERSION = 3;
+  // `settings` held the theme until the look went dark only on 2026-11-19;
+  // an old `theme` key is kept as saved and not read. `settings.guide ===
+  // false` hides the guide line; a store without the key shows it, so no
+  // migration is needed for it.
+  const DEFAULTS = () => ({ v: SCHEMA_VERSION, settings: {}, bests: {}, progress: {} });
+  // Each entry upgrades from version n to n + 1.
+  //   1 to 2: delay became minutes per train due. A v1 best is a shift's
+  //   total, which cannot be divided without its train count, so it is kept
+  //   under `v1_delay_totals` and not shown as a best.
+  const MIGRATIONS = {
+    1: s => {
+      const old = {};
+      if (plain(s.bests)) for (const [m, b] of Object.entries(s.bests)) {
+        if (plain(b) && "delay_min" in b) { old[m] = b.delay_min; delete b.delay_min; }
+      }
+      if (Object.keys(old).length) s.v1_delay_totals = old;
+      return { ...s, v: 2 };
+    },
+  //   2 to 3: the ladder. `progress` holds each level done, by station code.
+    2: s => ({ ...s, progress: {}, v: 3 }),
+  };
+  const plain = o => typeof o === "object" && o !== null && !Array.isArray(o);
+  const el = id => document.getElementById(id);
+
+  const banner = el("banner");
+  const problems = new Map();
+  // Built as text nodes: an error message or a corrupt saved value must
+  // never inject markup into the page.
+  function report(key, title, detail = "") {
+    problems.set(key, [title, detail]);
+    banner.replaceChildren();
+    for (const [t, d] of problems.values()) {
+      const line = document.createElement("div");
+      const b = document.createElement("b");
+      b.textContent = t;
+      line.append(b, d ? " " + d : "");
+      banner.append(line);
+    }
+    banner.classList.add("on");
+  }
+
+  // `writable` stays false when stored data could not be read: overwriting
+  // it with defaults would destroy whatever is there.
+  let state = DEFAULTS();
+  let writable = true;
+  function load() {
+    let raw;
+    try { raw = localStorage.getItem(STORE_KEY); }
+    catch (e) { writable = false; report("store", "Bests are not saved in this browser.", "Storage is blocked; the game plays on defaults."); return; }
+    if (raw === null) return;
+    try {
+      let s = JSON.parse(raw);
+      if (!plain(s) || !Number.isInteger(s.v)) throw new Error("no version");
+      if (s.v > SCHEMA_VERSION) throw new Error(`saved by a newer cabin (v${s.v})`);
+      const migrated = s.v < SCHEMA_VERSION;
+      while (s.v < SCHEMA_VERSION) s = MIGRATIONS[s.v](s);
+      state = { ...DEFAULTS(), ...s, settings: plain(s.settings) ? s.settings : {}, bests: plain(s.bests) ? s.bests : {}, progress: plain(s.progress) ? s.progress : {} };
+      // Write the migrated copy back at once, so the old shape never has to
+      // be read again.
+      if (migrated) save();
+    } catch (e) {
+      // Guard 3: keep the unreadable copy under its own key, then play and
+      // save on defaults. A different copy already kept there is never
+      // overwritten: then nothing is saved at all.
+      let kept = false;
+      try {
+        const old = localStorage.getItem(CORRUPT_KEY);
+        if (old === null || old === raw) { localStorage.setItem(CORRUPT_KEY, raw); kept = true; }
+      } catch (_) { /* refused: kept stays false */ }
+      writable = kept;
+      // The copy is safe under CORRUPT_KEY: put a readable store back now.
+      if (kept) save();
+      report("store", "Saved bests could not be read.", kept
+        ? `${e.message}. The saved copy is kept under ${CORRUPT_KEY}; defaults are in use, and new bests are saved.`
+        : `${e.message}. ${CORRUPT_KEY} already holds a different copy, or storage refused one, so nothing is overwritten and bests are not saved in this browser.`);
+    }
+  }
+  const savedEl = el("saved");
+  let savedTimer = 0;
+  function save() {
+    if (!writable) return;
+    try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); }
+    catch (e) {
+      writable = false;
+      report("store", "Bests are not saved in this browser.", "Storage is full or blocked; this page keeps them until it closes.");
+      return;
+    }
+    savedEl.classList.add("on");
+    clearTimeout(savedTimer);
+    savedTimer = setTimeout(() => savedEl.classList.remove("on"), 1200);
+  }
+
+  // ---- Palette, LED clock, dot-matrix board -----------------------------
+  // Canvas colours come from the same custom properties as the DOM, read
+  // once at boot: the look is dark only. Order is the App's `Palette`.
+  const PALETTE = ["bg", "fg", "dim", "trk", "route", "occ", "desc", "asp-r", "asp-y", "asp-g"];
+  let colours = [];
+  function readPalette() {
+    const cs = getComputedStyle(document.documentElement);
+    colours = PALETTE.map(k => cs.getPropertyValue("--" + k).trim());
+  }
+
+  // Seven segments per digit, unlit ones faint so the digit shape shows, as
+  // on a real LED clock. HH:MM large, SS small, as in the TTC wall's clock.
+  const SEGS = { 0: "abcdef", 1: "bc", 2: "abdeg", 3: "abcdg", 4: "bcfg", 5: "acdfg", 6: "acdefg", 7: "abc", 8: "abcdefg", 9: "abcdfg" };
+  const ledDigits = [];
+  function buildClock() {
+    const svg = el("ledclock"), NS = "http://www.w3.org/2000/svg";
+    const rect = (g, x, y, w, h, cls) => { const r = document.createElementNS(NS, "rect");
+      r.setAttribute("x", x); r.setAttribute("y", y); r.setAttribute("width", w); r.setAttribute("height", h); r.setAttribute("class", cls); g.append(r); return r; };
+    // One digit at x0, scale k: 20 x 36 units, 4-unit strokes.
+    const digit = (x0, k) => {
+      const g = document.createElementNS(NS, "g");
+      g.setAttribute("transform", `translate(${x0} ${36 - 36 * k}) scale(${k}) skewX(-6)`);
+      const t = 4, w = 20, h = 36, v = h / 2 - 1.5 * t;
+      const at = { a: [t, 0, w - 2 * t, t], b: [w - t, t, t, v], c: [w - t, h / 2 + t / 2, t, v], d: [t, h - t, w - 2 * t, t],
+                   e: [0, h / 2 + t / 2, t, v], f: [0, t, t, v], g: [t, h / 2 - t / 2, w - 2 * t, t] };
+      const segs = {};
+      for (const [n, r] of Object.entries(at)) segs[n] = rect(g, ...r, "seg");
+      svg.append(g);
+      ledDigits.push(segs);
+    };
+    const colon = x => { const g = document.createElementNS(NS, "g"); rect(g, x, 10, 4, 4, "seg on"); rect(g, x, 22, 4, 4, "seg on"); svg.append(g); };
+    digit(0, 1); digit(24, 1); colon(50); digit(60, 1); digit(84, 1); digit(114, .6); digit(130, .6);
+  }
+  function renderClock(s) {
+    const text = `${pad(Math.floor(s / 3600) % 24)}${pad(Math.floor(s / 60) % 60)}${pad(s % 60)}`;
+    ledDigits.forEach((segs, i) => { for (const [n, r] of Object.entries(segs)) r.classList.toggle("on", SEGS[text[i]].includes(n)); });
+  }
+
+  // A 5 x 7 dot font, one row of 5 bits per hex pair. Unlit dots are drawn
+  // faint, as on a real board. Characters outside the table print blank.
+  const GLYPH = {
+    A: "0E11111F111111", B: "1E11111E11111E", C: "0E11101010110E", D: "1C12111111121C", E: "1F10101E10101F",
+    F: "1F10101E101010", G: "0E11101711110F", H: "1111111F111111", I: "0E04040404040E", J: "0702020202120C",
+    K: "11121418141211", L: "1010101010101F", M: "111B1515111111", N: "11111915131111", O: "0E11111111110E",
+    P: "1E11111E101010", Q: "0E11111115120D", R: "1E11111E141211", S: "0F10100E01011E", T: "1F040404040404",
+    U: "1111111111110E", V: "11111111110A04", W: "1111111515150A", X: "11110A040A1111", Y: "1111110A040404",
+    Z: "1F01020408101F", 0: "0E11131519110E", 1: "040C040404040E", 2: "0E11010204081F", 3: "1F02040201110E",
+    4: "02060A121F0202", 5: "1F101E0101110E", 6: "0608101E11110E", 7: "1F010204080808", 8: "0E11110E11110E",
+    9: "0E11110F01020C", ":": "000C0C000C0C00", ".": "0000000000000C", "/": "00010204081000", "-": "0000001F000000",
+    "(": "02040808080402", ")": "08040202020408", "+": "0004041F040400", " ": "00000000000000",
+  };
+  const DOT = 2.5, BOARD_CHARS = 34;
+  const board = el("board");
+  let shownBoard = "";
+  function renderBoard(lines) {
+    const key = lines.join("\n");
+    if (key === shownBoard) return;
+    shownBoard = key;
+    const dpr = window.devicePixelRatio || 1, cw = BOARD_CHARS * 6 * DOT, ch = 2 * 8 * DOT;
+    board.style.width = cw + "px"; board.style.height = ch + "px";
+    board.width = Math.round(cw * dpr); board.height = Math.round(ch * dpr);
+    const g = board.getContext("2d");
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const cs = getComputedStyle(document.documentElement);
+    lines.forEach(([text, role], row) => {
+      g.fillStyle = cs.getPropertyValue("--" + role).trim();
+      const t = text.toUpperCase().padEnd(BOARD_CHARS).slice(0, BOARD_CHARS);
+      for (let i = 0; i < BOARD_CHARS; i++) {
+        const hex = GLYPH[t[i]] || GLYPH[" "];
+        for (let y = 0; y < 7; y++) {
+          const bits = parseInt(hex.substr(2 * y, 2), 16);
+          for (let x = 0; x < 5; x++) {
+            g.globalAlpha = bits & (16 >> x) ? 1 : .1;
+            g.beginPath();
+            g.arc((i * 6 + x + .5) * DOT, (row * 8 + y + .5) * DOT, DOT * .42, 0, 2 * Math.PI);
+            g.fill();
+          }
+        }
+      }
+    });
+    g.globalAlpha = 1;
+  }
+  // The board's two lines, from the readout's text: the shift on the first
+  // in amber, the three numbers with their bests on the second in red.
+  function refreshBoard() {
+    const t = id => el(id).textContent.trim();
+    const best = id => t(id).replace(/^best /, "");
+    const with_ = (v, id) => best(id) ? `${v}(${best(id)})` : v;
+    const scored = !el("scores").hidden;
+    if (level) return renderBoard([
+      [`${t("mode")} ${t("window")}`, "led-a"],
+      [`HANDLED ${t("handled")}/${level.trains} DELAY ${t("delay")} PB ${t("putbacks")}`, "led-r"],
+    ]);
+    renderBoard([
+      [`${t("mode")} ${t("window")} SEED ${t("seed")} ${t("speed")}`, "led-a"],
+      [scored ? `HANDLED ${with_(t("handled"), "b-handled")} DELAY ${with_(t("delay"), "b-delay")} PB ${with_(t("putbacks"), "b-putbacks")}` : "NOT SCORED", "led-r"],
+    ]);
+  }
+
+  // ---- Canvas ------------------------------------------------------------
+  const canvas = el("map");
+  const reduce = matchMedia("(prefers-reduced-motion: reduce)");
+  let app = null;
+  let dpr = 1;
+  function fit() {
+    dpr = window.devicePixelRatio || 1;
+    const r = canvas.getBoundingClientRect();
+    canvas.width = Math.max(1, Math.round(r.width * dpr));
+    canvas.height = Math.max(1, Math.round(r.height * dpr));
+    // Setting the size clears the canvas after this frame's draw: draw again
+    // now, with no time passing, or the frame paints blank.
+    if (app) draw(0);
+  }
+  new ResizeObserver(fit).observe(canvas);
+
+  // False once the App has thrown; the loop stops and the banner says why.
+  function draw(dt) {
+    try { app.frame(dt, dpr, reduce.matches, colours); return true; }
+    catch (e) { report("frame", "The panel stopped.", String(e && e.message || e)); return false; }
+  }
+
+  // ---- Panel input -------------------------------------------------------
+  // Under this many CSS px of travel a press is a click, not a drag.
+  const CLICK_SLOP_PX = 4;
+  const local = e => { const r = canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+  function wireInput() {
+    let press = null;
+    // The first pointer down owns the gesture; a second finger is ignored.
+    canvas.addEventListener("pointerdown", e => {
+      if (press) return;
+      const [x, y] = local(e);
+      press = { x, y, lx: x, ly: y, drag: false, id: e.pointerId };
+      canvas.setPointerCapture(e.pointerId);
+    });
+    canvas.addEventListener("pointermove", e => {
+      const [x, y] = local(e);
+      if (!press) { canvas.classList.toggle("over", app.hover(x, y)); return; }
+      if (e.pointerId !== press.id) return;
+      if (!press.drag && Math.hypot(x - press.x, y - press.y) > CLICK_SLOP_PX) {
+        press.drag = true;
+        canvas.classList.add("dragging");
+      }
+      if (press.drag) app.pan(x - press.lx, y - press.ly);
+      press.lx = x; press.ly = y;
+    });
+    const release = (e, cancelled) => {
+      if (!press || e.pointerId !== press.id) return;
+      canvas.classList.remove("dragging");
+      if (press.drag) app.release();
+      else if (!cancelled) app.click(press.x, press.y);
+      press = null;
+    };
+    canvas.addEventListener("pointerup", e => release(e, false));
+    canvas.addEventListener("pointercancel", e => release(e, true));
+    canvas.addEventListener("pointerleave", () => { if (!press) app.hover(-1e6, -1e6); });
+    canvas.addEventListener("contextmenu", e => e.preventDefault());
+    canvas.addEventListener("wheel", e => {
+      e.preventDefault();
+      const [x, y] = local(e);
+      // deltaMode 1 is lines (Firefox); one line is about 16 px.
+      app.wheel(x, y, e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY);
+    }, { passive: false });
+  }
+
+  // A mouse press leaves no focus on a control, so a later Space pauses
+  // rather than pressing the control again. Keyboard focus still works.
+  const noFocusOnPress = b => b.addEventListener("pointerdown", e => e.preventDefault());
+  const button = (text, onClick, cls = "") => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = text;
+    if (cls) b.className = cls;
+    noFocusOnPress(b);
+    b.addEventListener("click", onClick);
+    return b;
+  };
+
+  // ---- Status line ---------------------------------------------------------
+  const msgEl = el("msg"), exitsEl = el("exits");
+  let shownSeq = -1, shownExits = "";
+  // Grey an exit the interlocking would refuse and print why. The button
+  // stays enabled: a click still reaches the interlocking and the status
+  // line gives the same reason.
+  function markExit(b, why) {
+    if (!b) return;
+    b.classList.toggle("refused", !!why);
+    if (why) { b.dataset.why = why; b.title = why; } else { delete b.dataset.why; b.removeAttribute("title"); }
+  }
+  function renderStatus() {
+    const seq = app.status_seq();
+    if (seq !== shownSeq) {
+      shownSeq = seq;
+      const t = app.status();
+      msgEl.textContent = t || "Click a signal to choose the entry of a route, or press Ctrl K.";
+      msgEl.classList.toggle("refused", app.status_refused());
+    }
+    // A level's end owns the buttons under the panel (renderLevel).
+    if (levelEnded) return;
+    const rows = app.exits();
+    // The key leaves out each row's reason: it holds countdowns that change
+    // every second, and a button is never replaced between press and click.
+    // The reasons are written into the buttons that stay.
+    const key = app.selected() + "|" + rows.map(r => r.split("\t").slice(0, 3).join("\t")).join("|");
+    if (key === shownExits) {
+      rows.forEach((row, k) => markExit(exitsEl.children[k], row.split("\t")[3]));
+      return;
+    }
+    shownExits = key;
+    exitsEl.replaceChildren();
+    let set = -1;
+    for (const row of rows) {
+      const [id, name, on, why] = row.split("\t");
+      if (on === "1") set = Number(id);
+      const b = button(name, () => app.set_route(Number(id)), on === "1" ? "set" : "");
+      b.dataset.route = id;
+      markExit(b, why);
+      b.addEventListener("pointerenter", () => app.preview_route(Number(id)));
+      b.addEventListener("focus", () => app.preview_route(Number(id)));
+      b.addEventListener("pointerleave", () => app.preview_route(-1));
+      b.addEventListener("blur", () => app.preview_route(-1));
+      exitsEl.append(b);
+    }
+    if (set >= 0) exitsEl.append(button("Cancel route", () => app.cancel_route(set)));
+  }
+
+  // ---- Rack ------------------------------------------------------------------
+  // Rows are keyed by train or portal. A row whose key and action stay the
+  // same only has its text updated, so a button is never replaced between
+  // the press and the click.
+  const bays = {};
+  for (const sec of document.querySelectorAll(".bay")) bays[sec.dataset.bay] = { rows: sec.querySelector(".rows"), count: sec.querySelector("h2 .val"), shape: null };
+  // null, not "": an empty first rack (a level before its first train) must
+  // still draw its "No train." rows.
+  let shownRack = null;
+  function rackAction(action, arg) {
+    if (action === "accept") app.accept(Number(arg));
+    else if (action === "route") app.select(arg);
+  }
+  // The rack row under the pointer or focus, by key; "" for none.
+  let lit = "";
+  function light(key) { lit = key; app.light(key); }
+  function renderRack() {
+    const rows = app.rack();
+    const all = rows.join("\n");
+    if (all === shownRack) return;
+    shownRack = all;
+    const by = { due: [], platform: [], depart: [] };
+    for (const r of rows) { const f = r.split("\t"); by[f[0]].push(f); }
+    for (const [name, bay] of Object.entries(bays)) {
+      const list = by[name];
+      bay.count.textContent = String(list.length);
+      const shape = list.map(f => f[1] + ":" + f[4]).join(",");
+      if (shape !== bay.shape) {
+        bay.shape = shape;
+        bay.rows.replaceChildren();
+        if (!list.length) {
+          const none = document.createElement("div");
+          none.className = "none";
+          none.textContent = "No train.";
+          bay.rows.append(none);
+        }
+        for (const [, key, , , action, arg] of list) {
+          const row = document.createElement("div");
+          row.className = "row";
+          row.dataset.key = key;
+          const text = document.createElement("div");
+          text.innerHTML = '<div class="num"></div><div class="sub"></div>';
+          row.append(text);
+          if (action) row.append(button(action === "accept" ? "Accept" : "Route", () => rackAction(action, arg)));
+          row.append(button("Show", () => app.show(key), "show"));
+          // Hover or focus rings the train on the panel and draws its route.
+          row.addEventListener("pointerenter", () => light(key));
+          row.addEventListener("pointerleave", () => light(""));
+          row.addEventListener("focusin", () => light(key));
+          row.addEventListener("focusout", () => light(""));
+          bay.rows.append(row);
+        }
+      }
+      list.forEach((f, i) => {
+        const row = bay.rows.children[i];
+        row.title = f[6] || "";
+        row.querySelector(".num").textContent = f[2];
+        row.querySelector(".sub").textContent = f[3];
+      });
+    }
+    // A row that left the rack takes its ring with it.
+    if (lit && !document.querySelector(`.bay .row[data-key="${lit}"]`)) light("");
+  }
+
+  // ---- Next due --------------------------------------------------------------
+  // The next three trains not yet offered, so a train is known before it is
+  // due (plan A7). The portal's first letter is the side it comes from.
+  const nextEl = el("nextdue");
+  let shownNext = null;
+  function renderNext() {
+    const rows = app.upcoming(3);
+    const text = rows.length
+      ? "Next due: " + rows.map(r => { const [n, s, p] = r.split("\t"); return `${n} ${hhmm(Number(s))} ${p}`; }).join(" · ")
+      : "Next due: none left this shift.";
+    if (text === shownNext) return;
+    shownNext = text;
+    nextEl.textContent = text;
+  }
+
+  // ---- Command menu (UI card No. 03) ---------------------------------------
+  // Logic copied from design-catalogue/ui-tips.html: query letters in order,
+  // runs and word starts rewarded; arrows, Enter, one Esc; focus returns.
+  const cmd = el("cmd"), cmdq = el("cmdq"), cmdlist = el("cmdlist");
+  let opener = null, toRun = null, matches = [], commands = [];
+  const STATIC = () => [
+    { title: app.paused() ? "Resume" : "Pause", keys: "Space", run: togglePause },
+    { title: "Clear the chosen signal", keys: "Esc", run: () => app.escape() },
+    { title: "Cancel the chosen signal's route", keys: "Del", run: () => app.cancel_selected() },
+    { title: "What is real: sources, tags and constants", run: openReal },
+    ...(level ? [{ title: guideOn() ? "Hide the guide line" : "Show the guide line", run: () => setGuide(!guideOn()) }] : []),
+    level ? { title: `Replay level ${LEVELS.indexOf(level) + 1}: ${level.station}`, run: () => goStation(level.code) }
+          : { title: `Replay this shift (${app.mode()}, seed ${app.seed()})`, run: () => newShift(app.mode(), app.seed()) },
+    ...LEVELS.map((l, i) => {
+      const open = i === 0 || state.progress[LEVELS[i - 1].code];
+      return { title: `Level ${i + 1}: ${l.station}${state.progress[l.code] ? " (done)" : open ? "" : ` (locked: finish level ${i} first)`}`,
+               run: () => open ? goStation(l.code) : app_say(`Level ${i + 1} opens when level ${i} is done.`) };
+    }),
+    ...MODES.map(m => ({ title: `New Delhi shift: ${m}${m === "practice" ? ", not scored" : ""}`, run: () => newShift(m, null) })),
+  ];
+  function fuzzy(query, text) {
+    let from = 0, run = 0, score = 0;
+    for (const ch of query) {
+      const at = text.indexOf(ch, from);
+      if (at < 0) return -1;
+      run = at === from ? run + 1 : 0;
+      score += 1 + run * 2 + (at === 0 || text[at - 1] === " " ? 3 : 0);
+      from = at + 1;
+    }
+    return score;
+  }
+  function renderCommands() {
+    const q = cmdq.value.trim().toLowerCase();
+    matches = !q ? commands : commands.map(c => [fuzzy(q, c.title.toLowerCase()), c]).filter(([s]) => s >= 0)
+      .sort((a, b) => b[0] - a[0]).map(([, c]) => c);
+    cmdlist.replaceChildren();
+    matches.slice(0, 60).forEach((c, i) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.dataset.i = String(i);
+      b.append(c.title);
+      if (c.keys) { const k = document.createElement("kbd"); k.textContent = c.keys; b.append(k); }
+      cmdlist.append(b);
+    });
+    el("cmdcount").textContent = matches.length ? `${matches.length} commands${matches.length > 60 ? ", first 60 shown" : ""}` : "No matching command. Try fewer letters.";
+  }
+  function openCommands() {
+    if (cmd.open) return;
+    opener = document.activeElement;
+    toRun = null;
+    commands = [...STATIC(), ...app.commands().map(row => {
+      const [kind, id, title] = row.split("\t");
+      const n = Number(id);
+      return { title, run: kind === "accept" ? () => app.accept(n) : kind === "cancel" ? () => app.cancel_route(n) : () => app.set_route(n) };
+    })];
+    cmdq.value = "";
+    renderCommands();
+    cmd.showModal();
+    cmdq.focus();
+  }
+  function closeCommands(c = null) { toRun = c; cmd.close(); }
+  cmd.addEventListener("close", () => {
+    if (opener && opener.isConnected && opener !== document.body) opener.focus({ preventScroll: true });
+    const c = toRun;
+    toRun = null;
+    if (c) c.run();
+  });
+  cmd.addEventListener("click", e => {
+    const b = e.target.closest("[data-i]");
+    if (b) closeCommands(matches[Number(b.dataset.i)]);
+    else if (e.target === cmd) {
+      const r = cmd.getBoundingClientRect();
+      if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) closeCommands();
+    }
+  });
+  cmdq.addEventListener("input", renderCommands);
+  cmd.addEventListener("keydown", e => {
+    const bs = [...cmdlist.querySelectorAll("button")];
+    const i = bs.indexOf(document.activeElement);
+    if (e.key === "ArrowDown") { e.preventDefault(); if (bs.length) bs[(i + 1) % bs.length].focus(); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); if (i <= 0) cmdq.focus(); else bs[i - 1].focus(); }
+    else if (e.key === "Enter" && e.target === cmdq) { e.preventDefault(); if (matches[0]) closeCommands(matches[0]); }
+    else if (e.key === "Escape") {
+      // One press closes, and it does not also clear the chosen signal.
+      e.preventDefault(); e.stopPropagation(); closeCommands();
+    }
+  });
+  const cmdBtn = el("cmdopen");
+  noFocusOnPress(cmdBtn);
+  cmdBtn.addEventListener("click", openCommands);
+
+  // ---- What is real ----------------------------------------------------------
+  // Rows come from the App: layer counts and dates from the baked files,
+  // constants from the sim's own source. Built as text nodes.
+  const real = el("real");
+  let realOpener = null;
+  function fillTable(table, rows, cols) {
+    table.replaceChildren();
+    for (const row of rows) {
+      const f = row.split("\t");
+      const tr = table.insertRow();
+      cols.forEach((kind, i) => {
+        const td = tr.insertCell();
+        if (kind === "tag") {
+          const t = document.createElement("span");
+          t.className = "tag " + f[i];
+          t.textContent = f[i];
+          td.append(t);
+        } else {
+          if (kind) td.className = kind;
+          td.textContent = f[i];
+        }
+      });
+    }
+  }
+  function openReal() {
+    if (real.open) return;
+    if (cmd.open) closeCommands();
+    realOpener = document.activeElement;
+    fillTable(el("layers"), app.real(), ["", "tag", "why"]);
+    fillTable(el("consts"), app.constants(), ["", "v", "tag", "why"]);
+    real.showModal();
+    el("realclose").focus();
+  }
+  real.addEventListener("close", () => {
+    if (realOpener && realOpener.isConnected && realOpener !== document.body) realOpener.focus({ preventScroll: true });
+  });
+  real.addEventListener("click", e => {
+    const r = real.getBoundingClientRect();
+    if (e.target === real && (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom)) real.close();
+  });
+  el("realclose").addEventListener("click", () => real.close());
+  const realBtn = el("realopen");
+  noFocusOnPress(realBtn);
+  realBtn.addEventListener("click", openReal);
+
+  // ---- Keys --------------------------------------------------------------
+  const pauseBtn = el("pause");
+  noFocusOnPress(pauseBtn);
+  function togglePause() {
+    app.set_paused(!app.paused());
+    pauseBtn.textContent = app.paused() ? "Resume" : "Pause";
+  }
+  pauseBtn.addEventListener("click", togglePause);
+  // Speed changes how fast game time runs, never what the sim does with it.
+  const speedBtns = [...document.querySelectorAll("[data-speed]")];
+  function setSpeed(x) {
+    app.set_time_scale(x);
+    el("speed").textContent = "x" + app.time_scale();
+    speedBtns.forEach(b => b.setAttribute("aria-pressed", String(Number(b.dataset.speed) === app.time_scale())));
+  }
+  speedBtns.forEach(b => { noFocusOnPress(b); b.addEventListener("click", () => setSpeed(Number(b.dataset.speed))); });
+  const typing = e => e.target.closest && e.target.closest("input, textarea, select, button, [contenteditable]");
+  document.addEventListener("keydown", e => {
+    if (!app || e.isComposing) return;
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && !e.altKey && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      if (real.open) return;
+      if (cmd.open) closeCommands(); else openCommands();
+      return;
+    }
+    if (mod || e.altKey || cmd.open || real.open) return;
+    if (e.key === "Escape") { app.escape(); return; }
+    if (typing(e)) return;
+    if (e.key === " ") { e.preventDefault(); togglePause(); }
+    else if (e.key === "1" || e.key === "2" || e.key === "4") setSpeed(Number(e.key));
+    else if (e.key === "Delete" || e.key === "Backspace") { if (app.cancel_selected()) e.preventDefault(); }
+  });
+
+  // ---- Seed --------------------------------------------------------------
+  // `?seed=` replays a shift. A malformed one is said in the status line and
+  // a random seed is used and printed; it never stops the page.
+  function pickSeed() {
+    const raw = new URLSearchParams(location.search).get("seed");
+    const random = Math.floor(Math.random() * 1e9);
+    if (raw === null) return [random, ""];
+    if (/^\d{1,9}$/.test(raw)) return [Number(raw), ""];
+    return [random, `Seed "${raw.slice(0, 20)}" is not a whole number below 1000000000; playing seed ${random}.`];
+  }
+
+  // ---- Mode ------------------------------------------------------------------
+  // `?mode=` picks the shift; a malformed one is said and Normal is played.
+  const MODES = ["practice", "light", "normal", "peak"];
+  function pickMode() {
+    const raw = new URLSearchParams(location.search).get("mode");
+    if (raw === null) return ["normal", ""];
+    if (MODES.includes(raw)) return [raw, ""];
+    return ["normal", `Mode "${raw.slice(0, 20)}" is not one of ${MODES.join(", ")}; playing normal.`];
+  }
+  // A new page load is a new shift: the URL carries the mode and the seed,
+  // so the address bar is the replay record.
+  function newShift(mode, seed) {
+    const q = new URLSearchParams({ station: "ndls", mode });
+    if (seed !== null) q.set("seed", String(seed));
+    location.search = "?" + q.toString();
+  }
+
+  // ---- Station and ladder ------------------------------------------------------
+  // `?station=` names a level or `ndls`. A replay link from before the ladder
+  // (`?mode=`, `?seed=`) still opens NDLS; a bare URL opens the first level
+  // not yet done, and NDLS once all are.
+  let LEVELS = [];
+  function pickStation() {
+    const q = new URLSearchParams(location.search), raw = q.get("station");
+    const codes = LEVELS.map(l => l.code);
+    if (raw === "ndls" || codes.includes(raw)) return [raw, ""];
+    const fallback = q.has("mode") || q.has("seed") ? "ndls" : (codes.find(c => !state.progress[c]) || "ndls");
+    return [fallback, raw === null ? "" : `Station "${raw.slice(0, 20)}" is not one of ${["ndls", ...codes].join(", ")}; playing ${fallback}.`];
+  }
+  const goStation = code => { location.search = "?" + new URLSearchParams({ station: code }).toString(); };
+  let station = "ndls", level = null, levelEnded = false;
+  // Ends a level once: done saves progress; out of time says so.
+  function renderLevel() {
+    if (!level || levelEnded) return;
+    const done = app.level_done(), over = app.score()[3];
+    if (!done && !over) return;
+    levelEnded = true;
+    if (!app.paused()) togglePause();
+    const [handled, delay, putBacks] = app.score();
+    const i = LEVELS.indexOf(level), next = LEVELS[i + 1];
+    if (done) {
+      state.progress[level.code] = { done: true, delay_per_train: Math.round(delay * 10) / 10, put_backs: putBacks };
+      save();
+      app_say(`Level ${i + 1} done: all ${handled} trains handled, ${fmtDelay(delay)} min delay per train, ${putBacks} put back.`
+        + (writable ? "" : " Progress is not saved in this browser.") + (next ? ` Next: ${next.station}.` : " Next: New Delhi."));
+      exitsEl.replaceChildren(button(next ? `Level ${i + 2}: ${next.station}` : "New Delhi shift", () => next ? goStation(next.code) : newShift("light", null)));
+    } else {
+      app_say(`Time is up: ${handled} of ${level.trains} trains handled. Try the level again from Ctrl K, or press Again.`);
+      exitsEl.replaceChildren(button("Again", () => goStation(level.code)));
+    }
+    shownExits = "ended";
+    refreshBoard();
+  }
+
+  // ---- Guide -------------------------------------------------------------------
+  // One instruction, read from the rack: what a signaller does next, in the
+  // order a beginner should do it. The control it names is outlined.
+  const guideEl = el("guide"), guideText = el("guidetext");
+  let shownGuide = "";
+  const guideOn = () => state.settings.guide !== false;
+  // Hidden or shown by the player, and kept: the outline and the ring go
+  // with the line, so a hidden guide points at nothing.
+  function setGuide(on) {
+    state.settings = { ...state.settings, guide: on };
+    save();
+    guideEl.hidden = !level || !on;
+    shownGuide = "";
+    for (const n of document.querySelectorAll(".next")) n.classList.remove("next");
+    app.set_hint("");
+    if (on) renderGuide();
+    else app_say("Guide hidden. Ctrl K, then \"Show the guide line\", brings it back.");
+  }
+  el("guidehide").addEventListener("click", () => setGuide(false));
+  function renderGuide() {
+    if (!level || !guideOn()) return;
+    const rows = app.rack().map(r => r.split("\t"));
+    const sel = app.selected();
+    const waiting = rows.find(f => f[4] === "route" && (f[3].includes("needs a route")));
+    const offer = rows.find(f => f[4] === "accept");
+    const moving = rows.find(f => f[3].startsWith("running in") || f[3].startsWith("leaving"));
+    const dwell = rows.find(f => f[0] === "platform");
+    let text, target = null, hint = "";
+    if (levelEnded) text = level && app.level_done() ? "Level done. Press the button under the panel for the next one." : "Press Again to retry.";
+    else if (waiting && sel === waiting[5]) {
+      const out = waiting[0] === "depart", side = app.side_out(waiting[1]);
+      text = out ? `Choose where ${waiting[2]} goes: ${side ? `it is booked ${side}, so take a ${side} line. ` : ""}Click an exit ringed on the panel, or a button under it.`
+                 : `Choose a platform for ${waiting[2]}: click an exit ringed on the panel, or a button under it.`;
+      target = exitsEl;
+    } else if (waiting) {
+      const out = waiting[0] === "depart";
+      text = `${waiting[2]} waits at signal ${waiting[5]}${out ? ", its dwell done" : ""}. Click ${waiting[5]} on the panel (ringed), or press Route in the rack.`;
+      target = document.querySelector(`.bay .row[data-key="${waiting[1]}"] button`);
+      hint = waiting[5];
+    } else if (offer) {
+      text = `${offer[2]} is ${offer[3].split(",")[0]}. Press Accept in the rack to let it in.`;
+      target = document.querySelector(`.bay .row[data-key="${offer[1]}"] button`);
+    } else if (moving) text = `${moving[2]} is ${moving[3]}. Nothing to do: watch it run.`;
+    else if (dwell) {
+      const [where, left] = dwell[3].split(" dwell, ");
+      text = `${dwell[2]} dwells at ${where}, ${left}. Its route out comes next.`;
+    }
+    else text = "No train yet. The next is due soon; the clock runs four times real time.";
+    const key = text + "|" + hint + "|" + (target ? target.dataset.key || target.id || target.textContent : "");
+    if (key === shownGuide) return;
+    shownGuide = key;
+    guideText.textContent = text;
+    for (const n of document.querySelectorAll(".next")) n.classList.remove("next");
+    if (target) target.classList.add("next");
+    app.set_hint(hint);
+  }
+
+  // ---- Score and bests -------------------------------------------------------
+  // A best is kept per field, each in its own direction: more trains
+  // handled, less delay, fewer put-backs. One shift can set one field and
+  // not another, and a best can only improve.
+  const FIELDS = [["handled", (a, b) => Math.max(a, b)], ["delay_per_train", (a, b) => Math.min(a, b)], ["put_backs", (a, b) => Math.min(a, b)]];
+  const num = x => typeof x === "number" && Number.isFinite(x) && x >= 0;
+  function merge(a, b) {
+    if (!plain(a)) return plain(b) ? { ...b } : null;
+    if (!plain(b)) return { ...a };
+    const out = {};
+    for (const [k, better] of FIELDS) {
+      if (num(a[k]) && num(b[k])) out[k] = better(a[k], b[k]);
+      else if (num(a[k]) || num(b[k])) out[k] = num(a[k]) ? a[k] : b[k];
+    }
+    return out;
+  }
+  // Re-read the key before writing: another tab may have saved a best since
+  // this one loaded, and its value must not be lost.
+  function recordBest(mode, result) {
+    if (writable) {
+      try {
+        const s = JSON.parse(localStorage.getItem(STORE_KEY) || "null");
+        if (plain(s) && s.v === SCHEMA_VERSION && plain(s.bests)) {
+          for (const m of MODES) { const b = merge(state.bests[m], s.bests[m]); if (b) state.bests[m] = b; }
+        }
+      } catch (e) { /* unreadable now: load() reported it, and writable is false then */ }
+    }
+    const before = { ...(state.bests[mode] || {}) };
+    state.bests[mode] = merge(before, result);
+    save();
+    return FIELDS.map(([k]) => k).filter(k => state.bests[mode][k] !== before[k]);
+  }
+  const fmtDelay = x => x.toFixed(1);
+  function renderBests(mode) {
+    const b = plain(state.bests[mode]) ? state.bests[mode] : {};
+    el("b-handled").textContent = num(b.handled) ? `best ${b.handled}` : "";
+    el("b-delay").textContent = num(b.delay_per_train) ? `best ${fmtDelay(b.delay_per_train)}` : "";
+    el("b-putbacks").textContent = num(b.put_backs) ? `best ${b.put_backs}` : "";
+  }
+  let shownScore = "", ended = false;
+  const hhmm = s => `${pad(Math.floor(s / 3600) % 24)}:${pad(Math.floor(s / 60) % 60)}`;
+  function renderScore() {
+    const [handled, delay, putBacks, over] = app.score();
+    const key = `${handled}|${fmtDelay(delay)}|${putBacks}|${over}`;
+    if (key === shownScore) return;
+    shownScore = key;
+    el("handled").textContent = String(handled);
+    el("delay").textContent = fmtDelay(delay);
+    el("putbacks").textContent = String(putBacks);
+    refreshBoard();
+    if (!over || ended || level) return;
+    ended = true;
+    const mode = app.mode();
+    const better = recordBest(mode, { handled, delay_per_train: Math.round(delay * 10) / 10, put_backs: putBacks });
+    renderBests(mode);
+    refreshBoard();
+    if (!app.paused()) togglePause();
+    const names = { handled: "trains handled", delay_per_train: "delay per train", put_backs: "put-backs" };
+    app_say(`Shift over at ${hhmm(app.shift_window()[1])}: ${handled} train${handled === 1 ? "" : "s"} handled, ${fmtDelay(delay)} min delay per train, ${putBacks} put back.`
+      + (better.length ? ` New best: ${better.map(k => names[k]).join(", ")}.` : " No new best.")
+      + (writable ? "" : " Bests are not saved in this browser.")
+      + " Ctrl K for a replay or a new shift; Space plays on, unscored.");
+  }
+  // The page's own line in the status area, until the App says something new.
+  function app_say(text) {
+    msgEl.textContent = text;
+    msgEl.classList.remove("refused");
+    shownSeq = app.status_seq();
+  }
+
+  const pad = n => String(n).padStart(2, "0");
+  function boot(wasmBase64) {
+    load();
+    readPalette();
+    buildClock();
+    fit();
+    const [seed, seedNote] = pickSeed();
+    const [mode, modeNote] = pickMode();
+    let stationNote = "";
+    try {
+      const bytes = Uint8Array.from(atob(wasmBase64), c => c.charCodeAt(0));
+      wasm_bindgen.initSync({ module: bytes });
+      LEVELS = wasm_bindgen.App.levels().map(r => { const [code, st, skill, n] = r.split("\t"); return { code, station: st, skill, trains: Number(n) }; });
+      [station, stationNote] = pickStation();
+      level = LEVELS.find(l => l.code === station) || null;
+      app = new wasm_bindgen.App("map", seed, mode, station);
+    } catch (e) {
+      report("boot", "The panel failed to start.", String(e && e.message || e));
+      return;
+    }
+    el("attr").textContent = `© OpenStreetMap contributors, extract of ${app.osm_base().slice(0, 10)} · `
+      + `schematic · lengths and angles not to scale · not for real-world use`;
+    el("brand").textContent = `Cabin · ${station.toUpperCase()}`;
+    el("seed").textContent = String(app.seed());
+    setSpeed(app.time_scale());
+    el("mode").textContent = level ? `level ${LEVELS.indexOf(level) + 1}` : mode;
+    const [w0, w1] = app.shift_window();
+    el("window").textContent = level ? level.station : mode === "practice" ? "not scored" : `${hhmm(w0)}-${hhmm(w1)}`;
+    el("scores").hidden = mode === "practice" && !level;
+    if (level) renderBests("");
+    else renderBests(mode);
+    guideEl.hidden = !level || !guideOn();
+    refreshBoard();
+    wireInput();
+    if (level) msgEl.textContent = `Level ${LEVELS.indexOf(level) + 1}, ${level.station}: ${level.skill} ${level.trains} trains, all invented.`;
+    if (seedNote || modeNote || stationNote) msgEl.textContent = [stationNote, seedNote, modeNote].filter(Boolean).join(" ");
+    shownSeq = app.status_seq();
+    let last = performance.now();
+    let shown = -1;
+    function tick(now) {
+      const dt = now - last;
+      last = now;
+      // A pixel-ratio change at the same CSS size fires no ResizeObserver.
+      if ((window.devicePixelRatio || 1) !== dpr) fit();
+      if (!draw(dt)) return;
+      const s = Math.floor(app.clock_s());
+      if (s !== shown) { shown = s; el("clock").textContent = `${hhmm(s)}:${pad(s % 60)}`; renderClock(s); }
+      renderStatus();
+      renderScore();
+      renderRack();
+      renderNext();
+      renderLevel();
+      renderGuide();
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  }
+
+  window.addEventListener("error", e => report("js", "Script error.", e.message));
+  // `app` and `state` are exposed for the verification script's read-only hooks.
+  return { boot, get state() { return state; }, get app() { return app; }, STORE_KEY, SCHEMA_VERSION };
+})();
+</script>
+<!--BUNDLE-->
+</body>
+</html>
